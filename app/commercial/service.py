@@ -1387,7 +1387,13 @@ def create_commercial_proposal_version(
     from decimal import ROUND_HALF_UP
     from app.commercial.unit_normalizer import normalize_unit_quantity, normalize_unit_price
 
-    analysis = db.get(CommercialAnalysisDB, commercial_analysis_id)
+    analysis = (
+        db.query(CommercialAnalysisDB)
+        .filter(CommercialAnalysisDB.id == commercial_analysis_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
     if analysis is None:
         raise ValueError("Коммерческий анализ не найден")
 

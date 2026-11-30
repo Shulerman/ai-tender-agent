@@ -6,6 +6,7 @@ import uuid
 import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
+from sqlalchemy import event
 
 from app.database import SessionLocal
 from app.commercial.models import (
@@ -1638,13 +1639,33 @@ def test_supplier_product_mapping_reassignment_preserves_import_row(
         import_row.source_article_number,
     )
 
-    response = client.put(
-        f"/commercial/suppliers/{supplier.id}/product-mappings/{mapping.id}",
-        json={
-            "product_id": new_product.id,
-            "confirm_reassignment": True,
-        },
-    )
+    observed_lock_order = []
+    engine = db.get_bind()
+
+    def capture_lock_order(conn, cursor, statement, parameters, context, executemany):
+        sql = statement.lower()
+        if not sql.lstrip().startswith("select"):
+            return
+        if SupplierDB.__tablename__.lower() in sql:
+            observed_lock_order.append("supplier")
+        elif SupplierProductMappingDB.__tablename__.lower() in sql:
+            observed_lock_order.append("mapping")
+
+    event.listen(engine, "before_cursor_execute", capture_lock_order)
+    try:
+        response = client.put(
+            f"/commercial/suppliers/{supplier.id}/product-mappings/{mapping.id}",
+            json={
+                "product_id": new_product.id,
+                "confirm_reassignment": True,
+            },
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", capture_lock_order)
+
+    assert "supplier" in observed_lock_order
+    assert "mapping" in observed_lock_order
+    assert observed_lock_order.index("supplier") < observed_lock_order.index("mapping")
 
     assert response.status_code == 200
     db.refresh(mapping)

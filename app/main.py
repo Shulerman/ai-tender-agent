@@ -1106,6 +1106,18 @@ def reassign_supplier_product_mapping(
             detail="product_id должен быть целым числом",
         )
 
+    supplier = (
+        db.query(SupplierDB)
+        .filter_by(id=supplier_id)
+        .with_for_update()
+        .first()
+    )
+    if supplier is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Поставщик не найден",
+        )
+
     mapping = (
         db.query(SupplierProductMappingDB)
         .filter_by(id=mapping_id, supplier_id=supplier_id)
