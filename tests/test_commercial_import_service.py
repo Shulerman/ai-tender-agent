@@ -1123,5 +1123,172 @@ def test_supplier_product_mapping_is_isolated_between_suppliers(
         import_id=second_result["import_id"],
     ).count() == 0
 
+def test_import_reuses_pending_supplier_mapping_for_duplicate_article(
+    db,
+    test_id,
+    tmp_path,
+    monkeypatch,
+):
+    supplier = create_supplier(db, test_id)
+    product = create_product(
+        db,
+        test_id,
+        f"Товар для повторного артикула {test_id}",
+        f"CATALOG-DUP-{test_id}",
+    )
+    supplier_article = f"SUP-DUP-{test_id}"
+    file_path = create_excel_file(
+        tmp_path,
+        [
+            [supplier_article, "Название поставщика", 500, "RUB", "шт."],
+            [supplier_article, "Название поставщика", 600, "RUB", "шт."],
+        ],
+    )
 
+    parsed = {
+        "file_name": file_path.name,
+        "sheet_name": "Прайс",
+        "items": [
+            {
+                "source_row": row_number,
+                "source_name": "Название поставщика",
+                "source_article_number": supplier_article,
+                "name": "Название поставщика",
+                "article_number": f"CATALOG-DUP-{test_id}",
+                "price": Decimal(price),
+                "currency": "RUB",
+                "unit": "шт.",
+                "available_quantity": None,
+                "valid_until": None,
+                "delivery_time_days": None,
+            }
+            for row_number, price in ((2, "500"), (3, "600"))
+        ],
+        "errors": [],
+    }
+    monkeypatch.setattr(
+        "app.commercial.import_service.parse_price_list",
+        lambda *args, **kwargs: parsed,
+    )
+
+    result = run_import(db, supplier, file_path)
+
+    rows = (
+        db.query(PriceListImportRowDB)
+        .filter_by(import_id=result["import_id"])
+        .order_by(PriceListImportRowDB.source_row)
+        .all()
+    )
+    offers = db.query(SupplierOfferDB).filter_by(
+        import_id=result["import_id"]
+    ).all()
+    mappings = db.query(SupplierProductMappingDB).filter_by(
+        supplier_id=supplier.id,
+        normalized_supplier_article_number=f"sup-dup-{test_id}",
+    ).all()
+
+    assert len(rows) == 2
+    assert all(row.product_id == product.id for row in rows)
+    assert all(row.status == "Сопоставлен" for row in rows)
+    assert len(offers) == 2
+    assert all(offer.product_id == product.id for offer in offers)
+    assert len(mappings) == 1
+    assert mappings[0].product_id == product.id
+    assert result["matched_offers"] == 2
+    assert result["unmatched_rows"] == 0
+
+
+def test_import_rejects_second_catalog_product_for_pending_supplier_mapping(
+    db,
+    test_id,
+    tmp_path,
+    monkeypatch,
+):
+    supplier = create_supplier(db, test_id)
+    first_product = create_product(
+        db,
+        test_id,
+        f"Первый товар для повторного артикула {test_id}",
+        f"CATALOG-FIRST-{test_id}",
+    )
+    second_product = create_product(
+        db,
+        test_id,
+        f"Второй товар для повторного артикула {test_id}",
+        f"CATALOG-SECOND-{test_id}",
+    )
+    supplier_article = f"SUP-CONFLICT-{test_id}"
+    file_path = create_excel_file(
+        tmp_path,
+        [
+            [supplier_article, "Первый товар", 500, "RUB", "шт."],
+            [supplier_article, "Второй товар", 600, "RUB", "шт."],
+        ],
+    )
+
+    parsed = {
+        "file_name": file_path.name,
+        "sheet_name": "Прайс",
+        "items": [
+            {
+                "source_row": 2,
+                "source_name": "Первый товар",
+                "source_article_number": supplier_article,
+                "name": "Первый товар",
+                "article_number": f"CATALOG-FIRST-{test_id}",
+                "price": Decimal("500"),
+                "currency": "RUB",
+                "unit": "шт.",
+                "available_quantity": None,
+                "valid_until": None,
+                "delivery_time_days": None,
+            },
+            {
+                "source_row": 3,
+                "source_name": "Второй товар",
+                "source_article_number": supplier_article,
+                "name": "Второй товар",
+                "article_number": f"CATALOG-SECOND-{test_id}",
+                "price": Decimal("600"),
+                "currency": "RUB",
+                "unit": "шт.",
+                "available_quantity": None,
+                "valid_until": None,
+                "delivery_time_days": None,
+            },
+        ],
+        "errors": [],
+    }
+    monkeypatch.setattr(
+        "app.commercial.import_service.parse_price_list",
+        lambda *args, **kwargs: parsed,
+    )
+
+    result = run_import(db, supplier, file_path)
+
+    rows = (
+        db.query(PriceListImportRowDB)
+        .filter_by(import_id=result["import_id"])
+        .order_by(PriceListImportRowDB.source_row)
+        .all()
+    )
+    offers = db.query(SupplierOfferDB).filter_by(
+        import_id=result["import_id"]
+    ).all()
+    mappings = db.query(SupplierProductMappingDB).filter_by(
+        supplier_id=supplier.id,
+        normalized_supplier_article_number=f"sup-conflict-{test_id}",
+    ).all()
+
+    assert len(rows) == 2
+    assert rows[0].product_id == first_product.id
+    assert rows[0].status == "Сопоставлен"
+    assert rows[1].product_id is None
+    assert rows[1].status == "Требует сопоставления"
+    assert len(offers) == 1
+    assert offers[0].product_id == first_product.id
+    assert len(mappings) == 1
+    assert mappings[0].product_id == first_product.id
+    assert result["matched_offers"] == 1
+    assert result["unmatched_rows"] == 1
 

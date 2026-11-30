@@ -142,3 +142,63 @@ def normalize_unit_price(
         raise ValueError("В базе найден некорректный коэффициент пересчёта")
 
     return source_price / factor
+
+def normalize_unit_quantity(
+    quantity,
+    source_unit: str,
+    target_unit: str,
+    db=None,
+    product_id: int = None,
+    supplier_id: int = None,
+):
+    """Пересчитывает количество из исходной единицы в целевую."""
+
+    try:
+        amount = Decimal(str(quantity))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError("Некорректное количество")
+
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("Количество должно быть конечным неотрицательным числом")
+
+    source_name = _normalize_unit_name(source_unit)
+    target_name = _normalize_unit_name(target_unit)
+    source_definition = get_unit_definition(source_name)
+    target_definition = get_unit_definition(target_name)
+
+    if source_definition and target_definition:
+        source_family, source_factor, _ = source_definition
+        target_family, target_factor, _ = target_definition
+        if source_family != target_family:
+            raise ValueError(
+                "Нельзя пересчитывать единицы разных физических категорий"
+            )
+        return amount * source_factor / target_factor
+
+    if source_name == target_name:
+        return amount
+
+    if db is None or product_id is None:
+        raise ValueError(
+            "Для пересчёта нестандартных единиц требуется товар и база данных"
+        )
+
+    from app.commercial.service import get_product_unit_conversion
+
+    conversion = get_product_unit_conversion(
+        db=db,
+        product_id=product_id,
+        source_unit=source_unit,
+        target_unit=target_unit,
+        supplier_id=supplier_id,
+    )
+    if conversion is None:
+        raise ValueError(
+            f"Не найден коэффициент пересчёта: {source_unit} → {target_unit}"
+        )
+
+    factor = Decimal(str(conversion.conversion_factor))
+    if not factor.is_finite() or factor <= 0:
+        raise ValueError("В базе найден некорректный коэффициент пересчёта")
+
+    return amount * factor

@@ -26,6 +26,8 @@ from app.commercial.models import (
     CommercialAnalysisDB,
     CommercialMatchDB,
     CommercialMatchRunDB,
+    CommercialProposalDB,
+    CommercialProposalItemDB,
     ProductUnitConversionDB,
 )
 
@@ -1228,6 +1230,7 @@ def compare_supplier_offers(
     required_quantity,
 ):
     """Сравнивает актуальные предложения по полной стоимости закупки."""
+    from app.commercial.unit_normalizer import normalize_unit_quantity
 
     try:
         quantity = Decimal(str(required_quantity))
@@ -1245,47 +1248,6 @@ def compare_supplier_offers(
     if not product.unit:
         raise ValueError("У товара не указана единица измерения")
 
-    def normalize_quantity(value, source_unit, target_unit, supplier_id):
-        source_name = " ".join(source_unit.lower().strip().split())
-        target_name = " ".join(target_unit.lower().strip().split())
-
-        source_definition = get_unit_definition(source_name)
-        target_definition = get_unit_definition(target_name)
-
-        if source_definition and target_definition:
-            source_family, source_factor, _ = source_definition
-            target_family, target_factor, _ = target_definition
-
-            if source_family != target_family:
-                raise ValueError(
-                    "Нельзя пересчитывать единицы разных физических категорий"
-                )
-
-            return value * source_factor / target_factor
-
-        if source_name == target_name:
-            return value
-
-        conversion = get_product_unit_conversion(
-            db=db,
-            product_id=product_id,
-            source_unit=source_unit,
-            target_unit=target_unit,
-            supplier_id=supplier_id,
-        )
-
-        if conversion is None:
-            raise ValueError(
-                f"Не найден коэффициент пересчёта: "
-                f"{source_unit} → {target_unit}"
-            )
-
-        factor = Decimal(str(conversion.conversion_factor))
-
-        if not factor.is_finite() or factor <= 0:
-            raise ValueError("Некорректный коэффициент пересчёта")
-
-        return value * factor
 
     ranked_offers = []
     unranked_offers = []
@@ -1355,11 +1317,13 @@ def compare_supplier_offers(
             if not delivery_cost.is_finite() or delivery_cost < 0:
                 raise ValueError("Некорректная стоимость доставки")
 
-            available_target = normalize_quantity(
-                available,
-                offer.unit,
-                product.unit,
-                offer.supplier_id,
+            available_target = normalize_unit_quantity(
+                quantity=available,
+                source_unit=offer.unit,
+                target_unit=product.unit,
+                db=db,
+                product_id=product_id,
+                supplier_id=offer.supplier_id,
             )
 
             if available_target < quantity:
@@ -1374,6 +1338,9 @@ def compare_supplier_offers(
                 product_id=product_id,
                 supplier_id=offer.supplier_id,
             )
+            if normalized_price <= 0:
+                add_unranked("Цена предложения должна быть больше нуля")
+                continue
 
         except (ValueError, InvalidOperation, TypeError) as exc:
             add_unranked(str(exc))
@@ -1405,3 +1372,584 @@ def compare_supplier_offers(
         "expired_offers": expired_offers,
         "expired_unranked_offers": expired_unranked_offers,
     }
+
+
+def create_commercial_proposal_version(
+    db: Session,
+    commercial_analysis_id: int,
+    tender_analysis_id: int,
+    match_selections: dict = None,
+    selection_mode: str = "manual",
+):
+    """Создаёт неизменяемую версию предложения в ручном или автоматическом режиме."""
+
+    from copy import deepcopy
+    from decimal import ROUND_HALF_UP
+    from app.commercial.unit_normalizer import normalize_unit_quantity, normalize_unit_price
+
+    analysis = db.get(CommercialAnalysisDB, commercial_analysis_id)
+    if analysis is None:
+        raise ValueError("Коммерческий анализ не найден")
+
+    tender_analysis = db.get(TenderAnalysisDB, tender_analysis_id)
+    if (
+        tender_analysis is None
+        or tender_analysis.analysis_type != "technical_requirements"
+        or tender_analysis.status != "Завершён"
+    ):
+        raise ValueError("Требуется завершённый технический анализ")
+
+    document = db.get(TenderDocumentDB, tender_analysis.document_id)
+    tender = db.get(TenderDB, document.tender_id) if document else None
+    if document is None or tender is None or tender.tender_id != analysis.tender_id:
+        raise ValueError("Технический анализ относится к другому тендеру")
+
+    if match_selections is None:
+        match_selections = {}
+    if not isinstance(match_selections, dict):
+        raise ValueError("match_selections должен быть словарём")
+    if selection_mode not in {"manual", "automatic"}:
+        raise ValueError("selection_mode должен быть manual или automatic")
+    if selection_mode == "automatic" and match_selections:
+        raise ValueError("В автоматическом режиме match_selections должен быть пустым")
+
+    selections = {}
+    for requirement_id, match_id in match_selections.items():
+        try:
+            req_id = int(requirement_id)
+            selected_match_id = int(match_id)
+        except (TypeError, ValueError):
+            raise ValueError("Идентификаторы в match_selections должны быть целыми числами")
+        if isinstance(requirement_id, bool) or isinstance(match_id, bool):
+            raise ValueError("Булевы значения недопустимы в match_selections")
+        if req_id in selections:
+            raise ValueError("Повторный tender_requirement_id в match_selections")
+        selections[req_id] = selected_match_id
+
+    requirements = (
+        db.query(TenderRequirementDB)
+        .filter(
+            TenderRequirementDB.analysis_id == tender_analysis_id,
+            TenderRequirementDB.document_id == document.id,
+            TenderRequirementDB.requirement_type == "product",
+        )
+        .order_by(TenderRequirementDB.id)
+        .all()
+    )
+    requirement_ids = {item.id for item in requirements}
+    unknown_ids = set(selections) - requirement_ids
+    if unknown_ids:
+        raise ValueError(
+            "Выбор содержит требования вне указанного технического анализа: "
+            + ", ".join(map(str, sorted(unknown_ids)))
+        )
+
+    latest = (
+        db.query(CommercialProposalDB)
+        .filter(CommercialProposalDB.commercial_analysis_id == analysis.id)
+        .order_by(
+            CommercialProposalDB.version.desc(),
+            CommercialProposalDB.id.desc(),
+        )
+        .first()
+    )
+    version = (latest.version if latest else 0) + 1
+    now = datetime.now()
+    issues = []
+    prepared_items = []
+    known_total = Decimal("0.00")
+    all_ready = bool(requirements)
+
+    def as_decimal(value):
+        if value is None:
+            return None
+        try:
+            result = Decimal(str(value))
+        except (InvalidOperation, TypeError, ValueError):
+            return None
+        return result if result.is_finite() else None
+
+    def decode_json_text(value):
+        if not value:
+            return None
+        try:
+            return json.loads(value)
+        except (TypeError, ValueError):
+            return {"raw": value}
+
+    for position, requirement in enumerate(requirements, start=1):
+        match = None
+        product = None
+        manufacturer = None
+        offer = None
+        supplier = None
+        offer_verification = None
+        evidence_verification = None
+        position_issues = []
+
+        selected_match_id = selections.get(requirement.id)
+        if selection_mode == "automatic":
+            eligible_matches = []
+            candidates = (
+                db.query(CommercialMatchDB)
+                .filter(
+                    CommercialMatchDB.analysis_id == analysis.id,
+                    CommercialMatchDB.tender_requirement_id == requirement.id,
+                    CommercialMatchDB.match_status == "Полное соответствие",
+                    CommercialMatchDB.evidence_status == "Подтверждено",
+                )
+                .order_by(CommercialMatchDB.id)
+                .all()
+            )
+            for candidate in candidates:
+                latest_evidence = (
+                    db.query(CommercialMatchEvidenceVerificationDB)
+                    .filter(
+                        CommercialMatchEvidenceVerificationDB.commercial_match_id == candidate.id
+                    )
+                    .order_by(
+                        CommercialMatchEvidenceVerificationDB.verified_at.desc(),
+                        CommercialMatchEvidenceVerificationDB.id.desc(),
+                    )
+                    .first()
+                )
+                if (
+                    latest_evidence is not None
+                    and latest_evidence.verification_status == "Подтверждено"
+                ):
+                    eligible_matches.append((candidate, latest_evidence))
+
+            if len(eligible_matches) == 1:
+                match, evidence_verification = eligible_matches[0]
+            elif len(eligible_matches) > 1:
+                position_issues.append({
+                    "code": "MATCH_AMBIGUOUS",
+                    "message": "Найдено несколько товаров с подтверждённым полным соответствием; автоматический выбор невозможен",
+                })
+            else:
+                position_issues.append({
+                    "code": "NO_CONFIRMED_FULL_MATCH",
+                    "message": "Не найдено единственного товара с подтверждённым полным соответствием",
+                })
+        elif selected_match_id is None:
+            position_issues.append({
+                "code": "MATCH_NOT_SELECTED",
+                "message": "Для требования не выбран товар из результатов сопоставления",
+            })
+        else:
+            match = (
+                db.query(CommercialMatchDB)
+                .filter(
+                    CommercialMatchDB.id == selected_match_id,
+                    CommercialMatchDB.analysis_id == analysis.id,
+                    CommercialMatchDB.tender_requirement_id == requirement.id,
+                )
+                .first()
+            )
+            if match is None:
+                raise ValueError(
+                    f"Сопоставление {selected_match_id} не принадлежит "
+                    f"требованию {requirement.id} и коммерческому анализу"
+                )
+
+        if match is not None:
+            product = db.get(ProductDB, match.product_id) if match.product_id else None
+            if product is None:
+                position_issues.append({
+                    "code": "PRODUCT_MISSING",
+                    "message": "У выбранного сопоставления отсутствует товар каталога",
+                })
+            elif product.manufacturer_id:
+                manufacturer = db.get(ManufacturerDB, product.manufacturer_id)
+
+            if match.match_status != "Полное соответствие":
+                position_issues.append({
+                    "code": "TECHNICAL_MISMATCH",
+                    "message": "Техническое соответствие не подтверждено",
+                })
+
+            evidence_verification = (
+                db.query(CommercialMatchEvidenceVerificationDB)
+                .filter(
+                    CommercialMatchEvidenceVerificationDB.commercial_match_id == match.id
+                )
+                .order_by(
+                    CommercialMatchEvidenceVerificationDB.verified_at.desc(),
+                    CommercialMatchEvidenceVerificationDB.id.desc(),
+                )
+                .first()
+            )
+            evidence_ok = (
+                match.evidence_status == "Подтверждено"
+                and evidence_verification is not None
+                and evidence_verification.verification_status == "Подтверждено"
+            )
+            if not evidence_ok:
+                position_issues.append({
+                    "code": "EVIDENCE_NOT_CONFIRMED",
+                    "message": "Ручная проверка доказательств характеристик не подтверждена",
+                })
+
+            quantity = as_decimal(match.estimated_quantity)
+            automatic_unit_price = None
+            automatic_line_total = None
+
+            if selection_mode == "automatic":
+                eligible_offers = []
+                if product is not None and product.unit and quantity is not None and quantity > 0:
+                    offers = (
+                        db.query(SupplierOfferDB)
+                        .filter(SupplierOfferDB.product_id == product.id)
+                        .order_by(SupplierOfferDB.id)
+                        .all()
+                    )
+                    for candidate_offer in offers:
+                        if (
+                            candidate_offer.verification_status != "Подтверждено"
+                            or candidate_offer.valid_until is None
+                            or candidate_offer.valid_until <= now
+                            or str(candidate_offer.currency or "").strip().upper() != "RUB"
+                        ):
+                            continue
+
+                        candidate_price = as_decimal(candidate_offer.price)
+                        candidate_available = as_decimal(candidate_offer.available_quantity)
+                        candidate_delivery = as_decimal(candidate_offer.delivery_cost)
+                        if (
+                            candidate_price is None or candidate_price <= 0
+                            or candidate_available is None
+                            or candidate_delivery is None or candidate_delivery < 0
+                            or not candidate_offer.unit
+                        ):
+                            continue
+
+                        latest_offer_verification = (
+                            db.query(SupplierOfferVerificationDB)
+                            .filter(
+                                SupplierOfferVerificationDB.offer_id == candidate_offer.id
+                            )
+                            .order_by(
+                                SupplierOfferVerificationDB.verified_at.desc(),
+                                SupplierOfferVerificationDB.id.desc(),
+                            )
+                            .first()
+                        )
+                        if (
+                            latest_offer_verification is None
+                            or latest_offer_verification.verification_status != "Подтверждено"
+                        ):
+                            continue
+
+                        try:
+                            normalized_available = normalize_unit_quantity(
+                                quantity=candidate_available,
+                                source_unit=candidate_offer.unit,
+                                target_unit=product.unit,
+                                db=db,
+                                product_id=product.id,
+                                supplier_id=candidate_offer.supplier_id,
+                            )
+                            normalized_price = normalize_unit_price(
+                                price=candidate_offer.price,
+                                source_unit=candidate_offer.unit,
+                                target_unit=product.unit,
+                                db=db,
+                                product_id=product.id,
+                                supplier_id=candidate_offer.supplier_id,
+                            )
+                        except (ValueError, InvalidOperation, TypeError):
+                            continue
+
+                        if normalized_available < quantity or normalized_price <= 0:
+                            continue
+
+                        landed_total = normalized_price * quantity + candidate_delivery
+                        candidate_unit_price = normalized_price.quantize(
+                            Decimal("0.01"), rounding=ROUND_HALF_UP
+                        )
+                        candidate_line_total = landed_total.quantize(
+                            Decimal("0.01"), rounding=ROUND_HALF_UP
+                        )
+                        eligible_offers.append((
+                            landed_total,
+                            candidate_offer.id,
+                            candidate_offer,
+                            latest_offer_verification,
+                            candidate_unit_price,
+                            candidate_line_total,
+                        ))
+
+                if eligible_offers:
+                    (
+                        _,
+                        _,
+                        offer,
+                        offer_verification,
+                        automatic_unit_price,
+                        automatic_line_total,
+                    ) = min(eligible_offers, key=lambda item: (item[0], item[1]))
+                    supplier = db.get(SupplierDB, offer.supplier_id)
+                else:
+                    position_issues.append({
+                        "code": "NO_ELIGIBLE_OFFER",
+                        "message": "Нет подтверждённого действующего предложения в RUB с достаточным остатком и проверяемой стоимостью доставки",
+                    })
+            elif not match.offer_id:
+                position_issues.append({
+                    "code": "OFFER_NOT_SELECTED",
+                    "message": "Для сопоставления не выбрано предложение поставщика",
+                })
+            else:
+                offer = db.get(SupplierOfferDB, match.offer_id)
+                if offer is None or product is None or offer.product_id != product.id:
+                    position_issues.append({
+                        "code": "OFFER_PRODUCT_MISMATCH",
+                        "message": "Выбранное предложение отсутствует или относится к другому товару",
+                    })
+                    offer = None
+                else:
+                    supplier = db.get(SupplierDB, offer.supplier_id)
+                    offer_verification = (
+                        db.query(SupplierOfferVerificationDB)
+                        .filter(SupplierOfferVerificationDB.offer_id == offer.id)
+                        .order_by(
+                            SupplierOfferVerificationDB.verified_at.desc(),
+                            SupplierOfferVerificationDB.id.desc(),
+                        )
+                        .first()
+                    )
+
+            unit_price = (
+                automatic_unit_price
+                if selection_mode == "automatic"
+                else as_decimal(match.estimated_unit_price)
+            )
+            line_total = (
+                automatic_line_total
+                if selection_mode == "automatic"
+                else as_decimal(match.estimated_total_price)
+            )
+            offer_price = as_decimal(offer.price) if offer is not None else None
+            available = as_decimal(offer.available_quantity) if offer is not None else None
+            offer_currency = str(offer.currency or "").strip().upper() if offer else ""
+            delivery_cost = as_decimal(offer.delivery_cost) if offer is not None else None
+
+            normalized_available = None
+            availability_conversion_error = None
+            if offer is not None and available is not None and product is not None:
+                try:
+                    if not product.unit or not offer.unit:
+                        raise ValueError("Не указана единица измерения товара или предложения")
+                    normalized_available = normalize_unit_quantity(
+                        quantity=available,
+                        source_unit=offer.unit,
+                        target_unit=product.unit,
+                        db=db,
+                        product_id=product.id,
+                        supplier_id=offer.supplier_id,
+                    )
+                except (ValueError, InvalidOperation, TypeError) as exc:
+                    availability_conversion_error = str(exc)
+
+            price_errors = []
+            if offer is None:
+                price_errors.append("Предложение не выбрано или не соответствует товару")
+            else:
+                if (
+                    offer.verification_status != "Подтверждено"
+                    or offer_verification is None
+                    or offer_verification.verification_status != "Подтверждено"
+                ):
+                    price_errors.append("Предложение поставщика не подтверждено")
+                if selection_mode == "automatic":
+                    if offer.valid_until is None or offer.valid_until <= now:
+                        price_errors.append("Срок действия предложения не подтверждён")
+                elif offer.valid_until is not None and offer.valid_until < now:
+                    price_errors.append("Срок действия предложения истёк")
+                if offer_currency != "RUB" or (selection_mode == "manual" and str(match.currency or "").upper() != "RUB"):
+                    price_errors.append("Для расчёта поддерживается только RUB")
+                if offer_price is None or offer_price <= 0:
+                    price_errors.append("Цена предложения отсутствует или некорректна")
+                if quantity is None or quantity <= 0:
+                    price_errors.append("Количество для расчёта отсутствует или некорректно")
+                elif available is None:
+                    price_errors.append("Доступное количество поставщика не указано")
+                elif normalized_available is None:
+                    price_errors.append(
+                        "Не удалось проверить доступное количество в единицах товара"
+                        + (f": {availability_conversion_error}" if availability_conversion_error else "")
+                    )
+                elif normalized_available < quantity:
+                    price_errors.append("Недостаточно подтверждённого доступного количества")
+                if unit_price is None or unit_price <= 0:
+                    price_errors.append("Расчётная цена за единицу отсутствует или не положительна")
+                if line_total is None or line_total <= 0:
+                    price_errors.append("Итоговая стоимость позиции отсутствует или не положительна")
+                if delivery_cost is None or delivery_cost < 0:
+                    price_errors.append("Стоимость доставки отсутствует или некорректна")
+                if offer is not None and (not offer.unit or product is None or not product.unit):
+                    price_errors.append("Не указана единица измерения товара или предложения")
+
+                if (
+                    quantity is not None and quantity > 0
+                    and offer_price is not None and offer_price > 0
+                    and delivery_cost is not None and delivery_cost >= 0
+                    and offer is not None and offer.unit
+                    and product is not None and product.unit
+                ):
+                    try:
+                        current_normalized_price = normalize_unit_price(
+                            price=offer.price,
+                            source_unit=offer.unit,
+                            target_unit=product.unit,
+                            db=db,
+                            product_id=product.id,
+                            supplier_id=offer.supplier_id,
+                        )
+                        expected_unit_price = current_normalized_price.quantize(
+                            Decimal("0.01"), rounding=ROUND_HALF_UP
+                        )
+                        expected_line_total = (
+                            current_normalized_price * quantity + delivery_cost
+                        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                        if expected_unit_price <= 0:
+                            price_errors.append("Нормализованная цена предложения не положительна")
+                        if selection_mode == "manual":
+                            if unit_price is not None and unit_price != expected_unit_price:
+                                price_errors.append("Сохранённая цена за единицу не соответствует текущему предложению")
+                            if line_total is not None and line_total != expected_line_total:
+                                price_errors.append("Сохранённая сумма позиции не соответствует текущей цене и доставке")
+                    except (ValueError, InvalidOperation, TypeError) as exc:
+                        price_errors.append("Не удалось перепроверить цену предложения: " + str(exc))
+
+            price_ok = not price_errors
+            if not price_ok:
+                for message in price_errors:
+                    position_issues.append({
+                        "code": "PRICE_NOT_VERIFIED",
+                        "message": message,
+                    })
+            else:
+                known_total += line_total
+
+            if position_issues:
+                all_ready = False
+
+            source_references = {
+                "tender_analysis_id": tender_analysis.id,
+                "document_id": requirement.document_id,
+                "source_chunk_id": requirement.source_chunk_id,
+                "evidence_quote": requirement.evidence_quote,
+                "match_evidence_references": decode_json_text(match.evidence_references),
+            }
+
+            prepared_items.append({
+                "proposal_id": None,
+                "tender_requirement_id": requirement.id,
+                "commercial_match_id": match.id,
+                "product_id": product.id if product else None,
+                "offer_id": offer.id if offer else None,
+                "supplier_id": supplier.id if supplier else None,
+                "position_number": position,
+                "requirement_text_snapshot": requirement.requirement_text,
+                "product_name_snapshot": product.name if product else None,
+                "product_article_snapshot": product.article_number if product else None,
+                "manufacturer_name_snapshot": manufacturer.name if manufacturer else None,
+                "product_description_snapshot": product.description if product else None,
+                "technical_characteristics_snapshot": product.technical_characteristics if product else None,
+                "technical_attributes_snapshot": deepcopy(product.technical_attributes) if product else None,
+                "product_unit_snapshot": product.unit if product else None,
+                "supplier_name_snapshot": supplier.name if supplier else None,
+                "offer_price_snapshot": offer.price if offer else None,
+                "offer_currency_snapshot": offer.currency if offer else None,
+                "offer_unit_snapshot": offer.unit if offer else None,
+                "available_quantity_snapshot": offer.available_quantity if offer else None,
+                "availability_status_snapshot": offer.availability_status if offer else None,
+                "delivery_time_days_snapshot": offer.delivery_time_days if offer else None,
+                "payment_terms_snapshot": offer.payment_terms if offer else None,
+                "delivery_cost_snapshot": offer.delivery_cost if offer else None,
+                "offer_received_at_snapshot": offer.received_at if offer else None,
+                "offer_valid_until_snapshot": offer.valid_until if offer else None,
+                "offer_verification_status_snapshot": offer.verification_status if offer else None,
+                "quantity": quantity,
+                "unit": match.estimated_quantity and (product.unit if product else None),
+                "unit_price": unit_price if price_ok else None,
+                "line_total": line_total if price_ok else None,
+                "currency": "RUB",
+                "price_verification_status": "Подтверждена" if price_ok else "Не подтверждена",
+                "match_status_snapshot": match.match_status,
+                "match_score_snapshot": match.match_score,
+                "confirmed_characteristics_snapshot": match.confirmed_characteristics,
+                "missing_characteristics_snapshot": match.missing_characteristics,
+                "discrepancies_snapshot": match.discrepancies,
+                "evidence_status_snapshot": match.evidence_status,
+                "evidence_references_snapshot": match.evidence_references,
+                "evidence_verified_at_snapshot": evidence_verification.verified_at if evidence_verification else None,
+                "evidence_verified_by_snapshot": evidence_verification.verified_by if evidence_verification else None,
+                "evidence_basis_snapshot": evidence_verification.basis if evidence_verification else None,
+                "evidence_reference_snapshot": evidence_verification.evidence_reference if evidence_verification else None,
+                "evidence_notes_snapshot": evidence_verification.notes if evidence_verification else None,
+                "source_references": source_references,
+                "notes": match.notes,
+                "recommendation": match.recommendation,
+            })
+        else:
+            all_ready = False
+            prepared_items.append({
+                "proposal_id": None,
+                "tender_requirement_id": requirement.id,
+                "commercial_match_id": None,
+                "product_id": None,
+                "offer_id": None,
+                "supplier_id": None,
+                "position_number": position,
+                "requirement_text_snapshot": requirement.requirement_text,
+                "currency": "RUB",
+                "price_verification_status": "Не подтверждена",
+                "source_references": {
+                    "tender_analysis_id": tender_analysis.id,
+                    "document_id": requirement.document_id,
+                    "source_chunk_id": requirement.source_chunk_id,
+                    "evidence_quote": requirement.evidence_quote,
+                },
+                "notes": "Товар не выбран",
+            })
+
+        for issue in position_issues:
+            issues.append({
+                "position_number": position,
+                "tender_requirement_id": requirement.id,
+                **issue,
+            })
+
+    if not requirements:
+        issues.append({
+            "code": "NO_PRODUCT_REQUIREMENTS",
+            "message": "В техническом анализе не найдены товарные требования",
+        })
+
+    status = "Готово" if all_ready and requirements else "Неполное"
+    proposal = CommercialProposalDB(
+        commercial_analysis_id=analysis.id,
+        tender_analysis_id=tender_analysis.id,
+        version=version,
+        status=status,
+        currency="RUB",
+        total_amount=known_total if status == "Готово" else None,
+        known_total_amount=known_total,
+        issues=issues,
+        generated_at=now,
+    )
+
+    try:
+        db.add(proposal)
+        db.flush()
+        for item_data in prepared_items:
+            item_data["proposal_id"] = proposal.id
+            db.add(CommercialProposalItemDB(**item_data))
+        db.commit()
+        db.refresh(proposal)
+        return proposal
+    except Exception:
+        db.rollback()
+        raise

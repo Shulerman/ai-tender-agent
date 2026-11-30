@@ -2219,3 +2219,46 @@ def test_manual_commercial_match_rejects_technical_requirement(db):
                 "tender_requirement": requirement.requirement_text,
             },
         )
+
+def test_normalize_unit_quantity_converts_standard_units():
+    from app.commercial.unit_normalizer import normalize_unit_quantity
+
+    assert normalize_unit_quantity(Decimal("2"), "кг", "г") == Decimal("2000")
+    assert normalize_unit_quantity(Decimal("250"), "см", "м") == Decimal("2.50")
+
+
+def test_normalize_unit_quantity_uses_supplier_packaging_conversion(monkeypatch):
+    from types import SimpleNamespace
+    import app.commercial.service as commercial_service
+    from app.commercial.unit_normalizer import normalize_unit_quantity
+
+    calls = {}
+    def fake_conversion(**kwargs):
+        calls.update(kwargs)
+        return SimpleNamespace(conversion_factor=Decimal("12"))
+
+    monkeypatch.setattr(commercial_service, "get_product_unit_conversion", fake_conversion)
+    result = normalize_unit_quantity(
+        Decimal("5"), "упаковка", "шт.", db=object(),
+        product_id=17, supplier_id=23,
+    )
+
+    assert result == Decimal("60")
+    assert calls["product_id"] == 17
+    assert calls["supplier_id"] == 23
+
+
+def test_normalize_unit_quantity_rejects_different_families():
+    import pytest
+    from app.commercial.unit_normalizer import normalize_unit_quantity
+
+    with pytest.raises(ValueError, match="разных физических категорий"):
+        normalize_unit_quantity(Decimal("1"), "кг", "л")
+
+
+def test_normalize_unit_quantity_rejects_invalid_quantity():
+    import pytest
+    from app.commercial.unit_normalizer import normalize_unit_quantity
+
+    with pytest.raises(ValueError, match="конечным неотрицательным"):
+        normalize_unit_quantity(Decimal("-1"), "кг", "г")

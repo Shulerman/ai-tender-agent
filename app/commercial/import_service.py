@@ -238,6 +238,7 @@ def import_price_list(
     created_offers = 0
     saved_rows = 0
     saved_errors = []
+    mapping_cache = {}
 
     try:
         db.add(import_record)
@@ -254,14 +255,16 @@ def import_price_list(
 
             mapping = None
             if normalized_article:
-                mapping = (
-                    db.query(SupplierProductMappingDB)
-                    .filter_by(
-                        supplier_id=supplier_id,
-                        normalized_supplier_article_number=normalized_article,
+                if normalized_article not in mapping_cache:
+                    mapping_cache[normalized_article] = (
+                        db.query(SupplierProductMappingDB)
+                        .filter_by(
+                            supplier_id=supplier_id,
+                            normalized_supplier_article_number=normalized_article,
+                        )
+                        .first()
                     )
-                    .first()
-                )
+                mapping = mapping_cache[normalized_article]
 
             if mapping is not None:
                 mapped_product = db.get(ProductDB, mapping.product_id)
@@ -303,7 +306,7 @@ def import_price_list(
                     ]
                     if len(article_matches) == 1 and article_matches[0].id == product.id:
                         now = datetime.now()
-                        db.add(SupplierProductMappingDB(
+                        mapping = SupplierProductMappingDB(
                             supplier_id=supplier_id,
                             supplier_article_number=str(
                                 item.get("source_article_number")
@@ -316,7 +319,9 @@ def import_price_list(
                             ),
                             created_at=now,
                             updated_at=now,
-                        ))
+                        )
+                        db.add(mapping)
+                        mapping_cache[normalized_article] = mapping
 
             row_status = (
                 "Сопоставлен"

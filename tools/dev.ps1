@@ -57,13 +57,38 @@ function Invoke-PreparedTargetedTests {
         $testExitCode = $LASTEXITCODE
     }
     finally {
+        $cleanupErrors = [System.Collections.Generic.List[string]]::new()
+
         foreach ($name in $previousEnvironment.Keys) {
-            if ($null -eq $previousEnvironment[$name]) {
-                Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+            try {
+                if ($null -eq $previousEnvironment[$name]) {
+                    Remove-Item "Env:$name" -ErrorAction Stop
+                }
+                else {
+                    Set-Item "Env:$name" $previousEnvironment[$name] -ErrorAction Stop
+                }
             }
-            else {
-                Set-Item "Env:$name" $previousEnvironment[$name]
+            catch {
+                $cleanupErrors.Add("Не удалось восстановить переменную $name`: $($_.Exception.Message)")
             }
+        }
+
+        if ($testDatabase -match '^ci_targeted_[0-9a-f]{32}\.db$') {
+            foreach ($suffix in @("", "-wal", "-shm", "-journal")) {
+                $databasePath = Join-Path (Get-Location).Path "$testDatabase$suffix"
+                try {
+                    if (Test-Path -LiteralPath $databasePath -PathType Leaf) {
+                        Remove-Item -LiteralPath $databasePath -Force -ErrorAction Stop
+                    }
+                }
+                catch {
+                    $cleanupErrors.Add("Не удалось удалить временный файл БД $databasePath`: $($_.Exception.Message)")
+                }
+            }
+        }
+
+        foreach ($cleanupError in $cleanupErrors) {
+            Write-Warning $cleanupError
         }
     }
 

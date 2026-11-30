@@ -1,0 +1,225 @@
+from datetime import datetime, timedelta
+import uuid
+
+import pytest
+
+from app.database import SessionLocal, TenderDB
+from app.documents.models import TenderDocumentDB, TenderAnalysisDB, TenderRequirementDB
+from app.commercial.models import (
+    CommercialAnalysisDB,
+    CommercialMatchDB,
+    CommercialMatchEvidenceVerificationDB,
+    CommercialProposalDB,
+    CommercialProposalItemDB,
+    ManufacturerDB,
+    ProductDB,
+    SupplierDB,
+    SupplierOfferDB,
+    SupplierOfferVerificationDB,
+)
+from app.commercial.service import create_commercial_proposal_version
+
+
+@pytest.fixture
+def db():
+    session = SessionLocal()
+    try:
+        yield session
+    finally:
+        session.rollback()
+        session.close()
+
+
+def scenario(db):
+    suffix = uuid.uuid4().hex
+    tender = TenderDB(tender_id=f"PROPOSAL-{suffix}", title="Proposal test")
+    db.add(tender)
+    db.commit()
+    db.refresh(tender)
+
+    analysis = CommercialAnalysisDB(tender_id=tender.tender_id)
+    db.add(analysis)
+    db.flush()
+
+    document = TenderDocumentDB(
+        document_uuid=str(uuid.uuid4()),
+        tender_id=tender.id,
+        original_name="proposal_test.html",
+        file_path="proposal_test.html",
+        detected_extension=".html",
+        size_bytes=100,
+    )
+    db.add(document)
+    db.flush()
+
+    tender_analysis = TenderAnalysisDB(
+        document_id=document.id,
+        analysis_type="technical_requirements",
+        status="Завершён",
+        result_json={},
+    )
+    db.add(tender_analysis)
+    db.flush()
+
+    requirement = TenderRequirementDB(
+        document_id=document.id,
+        analysis_id=tender_analysis.id,
+        requirement_type="product",
+        requirement_text="Требуется тестовый товар",
+        attributes={"quantity": 2, "unit": "шт."},
+        evidence_quote="Тестовая цитата",
+        extraction_status="Проверено",
+    )
+    db.add(requirement)
+    db.flush()
+
+    manufacturer = ManufacturerDB(name=f"Maker {suffix}")
+    supplier = SupplierDB(name=f"Supplier {suffix}")
+    db.add_all([manufacturer, supplier])
+    db.flush()
+
+    product = ProductDB(
+        name="Test product",
+        article_number="T-1",
+        manufacturer_id=manufacturer.id,
+        unit="шт.",
+        technical_attributes={"material": "steel"},
+    )
+    db.add(product)
+    db.flush()
+
+    offer = SupplierOfferDB(
+        supplier_id=supplier.id,
+        product_id=product.id,
+        price=100,
+        currency="RUB",
+        unit="шт.",
+        available_quantity=10,
+        availability_status="В наличии",
+        delivery_cost=50,
+        received_at=datetime.now(),
+        valid_until=datetime.now() + timedelta(days=7),
+        source_type="manual",
+        verification_status="Подтверждено",
+    )
+    db.add(offer)
+    db.flush()
+
+    match = CommercialMatchDB(
+        analysis_id=analysis.id,
+        tender_requirement_id=requirement.id,
+        product_id=product.id,
+        offer_id=offer.id,
+        tender_requirement=requirement.requirement_text,
+        match_status="Полное соответствие",
+        match_score=100,
+        evidence_status="Подтверждено",
+        estimated_quantity=2,
+        estimated_unit_price=100,
+        estimated_total_price=250,
+        currency="RUB",
+    )
+    db.add(match)
+    db.flush()
+
+    db.add_all([
+        SupplierOfferVerificationDB(
+            offer_id=offer.id,
+            verification_status="Подтверждено",
+            verified_at=datetime.now(),
+            verified_by="tester",
+        ),
+        CommercialMatchEvidenceVerificationDB(
+            commercial_match_id=match.id,
+            verification_status="Подтверждено",
+            verified_at=datetime.now(),
+            verified_by="tester",
+            basis="Проверено по документации",
+            evidence_reference="page-1",
+        ),
+    ])
+    db.commit()
+    return analysis, tender_analysis, requirement, product, offer, match
+
+
+def test_creates_complete_version_from_explicit_selections(db):
+    analysis, tender_analysis, requirement, product, offer, match = scenario(db)
+
+    proposal = create_commercial_proposal_version(
+        db,
+        analysis.id,
+        tender_analysis.id,
+        {requirement.id: match.id},
+    )
+
+    item = (
+        db.query(CommercialProposalItemDB)
+        .filter_by(proposal_id=proposal.id)
+        .one()
+    )
+    assert proposal.version == 1
+    assert proposal.status == "Готово"
+    assert proposal.total_amount == 250
+    assert proposal.known_total_amount == 250
+    assert item.product_id == product.id
+    assert item.offer_id == offer.id
+    assert item.supplier_id == offer.supplier_id
+    assert item.evidence_verified_by_snapshot == "tester"
+    assert item.price_verification_status == "Подтверждена"
+
+
+def test_keeps_requirement_when_product_is_not_selected(db):
+    analysis, tender_analysis, requirement, _, _, _ = scenario(db)
+
+    proposal = create_commercial_proposal_version(
+        db,
+        analysis.id,
+        tender_analysis.id,
+    )
+
+    item = (
+        db.query(CommercialProposalItemDB)
+        .filter_by(proposal_id=proposal.id)
+        .one()
+    )
+    assert proposal.status == "Неполное"
+    assert proposal.total_amount is None
+    assert item.tender_requirement_id == requirement.id
+    assert item.commercial_match_id is None
+    assert item.product_id is None
+    assert any(issue["code"] == "MATCH_NOT_SELECTED" for issue in proposal.issues)
+
+
+def test_rejects_match_from_another_requirement(db):
+    analysis, tender_analysis, requirement, _, _, match = scenario(db)
+    other = TenderRequirementDB(
+        document_id=requirement.document_id,
+        analysis_id=tender_analysis.id,
+        requirement_type="product",
+        requirement_text="Другое требование",
+    )
+    db.add(other)
+    db.commit()
+
+    with pytest.raises(ValueError, match="не принадлежит"):
+        create_commercial_proposal_version(
+            db,
+            analysis.id,
+            tender_analysis.id,
+            {other.id: match.id},
+        )
+
+
+def test_creates_new_immutable_version(db):
+    analysis, tender_analysis, requirement, _, _, match = scenario(db)
+    first = create_commercial_proposal_version(
+        db, analysis.id, tender_analysis.id, {requirement.id: match.id}
+    )
+    second = create_commercial_proposal_version(
+        db, analysis.id, tender_analysis.id, {requirement.id: match.id}
+    )
+
+    assert second.version == first.version + 1
+    assert db.query(CommercialProposalDB).filter_by(
+        commercial_analysis_id=analysis.id
+    ).count() == 2

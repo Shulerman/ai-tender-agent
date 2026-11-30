@@ -51,6 +51,8 @@ from app.commercial.models import (
     CommercialMatchRunDB,
     CommercialMatchDB,
     ProductDuplicateReviewDB,
+    CommercialProposalDB,
+    CommercialProposalItemDB,
 )
 
 from app.commercial.excel_importer import inspect_price_list
@@ -68,6 +70,7 @@ from app.commercial.service import (
     get_commercial_match_evidence_verifications,
     run_commercial_matcher,
     compare_supplier_offers,
+    create_commercial_proposal_version,
 )
 
 
@@ -2007,6 +2010,253 @@ def select_commercial_match_offer(
         "freshness_warning": selected["freshness_warning"],
     }
 
+
+def _commercial_proposal_payload(db: Session, proposal: CommercialProposalDB):
+    """Возвращает версию предложения вместе с сохранёнными снимками позиций."""
+
+    proposal_data = {
+        column.name: getattr(proposal, column.name)
+        for column in CommercialProposalDB.__table__.columns
+    }
+    items = (
+        db.query(CommercialProposalItemDB)
+        .filter(CommercialProposalItemDB.proposal_id == proposal.id)
+        .order_by(
+            CommercialProposalItemDB.position_number,
+            CommercialProposalItemDB.id,
+        )
+        .all()
+    )
+    proposal_data["items"] = [
+        {
+            column.name: getattr(item, column.name)
+            for column in CommercialProposalItemDB.__table__.columns
+        }
+        for item in items
+    ]
+    return proposal_data
+
+
+@app.post("/commercial/analyses/{analysis_id}/proposals")
+def create_commercial_proposal_endpoint(
+    analysis_id: int,
+    payload: dict,
+    db: Session = Depends(get_db),
+):
+    """Создаёт неизменяемую версию предложения по явному выбору сопоставлений."""
+
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=422,
+            detail="Тело запроса должно быть JSON-объектом",
+        )
+
+    if set(payload) - {"tender_analysis_id", "match_selections", "selection_mode"}:
+        raise HTTPException(
+            status_code=422,
+            detail="Недопустимые поля запроса",
+        )
+
+    tender_analysis_id = payload.get("tender_analysis_id")
+    if (
+        isinstance(tender_analysis_id, bool)
+        or not isinstance(tender_analysis_id, int)
+        or tender_analysis_id <= 0
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="tender_analysis_id должен быть положительным целым числом",
+        )
+
+    selection_mode = payload.get("selection_mode", "manual")
+    if selection_mode not in {"manual", "automatic"}:
+        raise HTTPException(status_code=422, detail="selection_mode должен быть manual или automatic")
+
+    match_selections = payload.get("match_selections", {})
+    if not isinstance(match_selections, dict):
+        raise HTTPException(
+            status_code=422,
+            detail="match_selections должен быть JSON-объектом",
+        )
+
+    if selection_mode == "automatic" and match_selections:
+        raise HTTPException(status_code=422, detail="В автоматическом режиме match_selections должен быть пустым")
+
+    for requirement_id, match_id in match_selections.items():
+        if (
+            not isinstance(requirement_id, str)
+            or not requirement_id.isdigit()
+            or int(requirement_id) <= 0
+            or isinstance(match_id, bool)
+            or not isinstance(match_id, int)
+            or match_id <= 0
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "match_selections должен содержать положительные ID "
+                    "требований и целочисленные ID сопоставлений"
+                ),
+            )
+
+    try:
+        proposal = create_commercial_proposal_version(
+            db=db,
+            commercial_analysis_id=analysis_id,
+            tender_analysis_id=tender_analysis_id,
+            match_selections=match_selections,
+            selection_mode=selection_mode,
+        )
+    except ValueError as exc:
+        message = str(exc)
+        status_code = (
+            404
+            if message in {
+                "Коммерческий анализ не найден",
+                "Анализ требований тендера не найден",
+            }
+            or "не найдено" in message.lower()
+            else 422
+        )
+        raise HTTPException(status_code=status_code, detail=message)
+
+    return _commercial_proposal_payload(db, proposal)
+
+@app.get("/commercial/analyses/{analysis_id}/proposals")
+def list_commercial_proposals(
+    analysis_id: int,
+    db: Session = Depends(get_db),
+):
+    """Возвращает все неизменяемые версии КП коммерческого анализа."""
+
+    analysis = db.get(CommercialAnalysisDB, analysis_id)
+    if analysis is None:
+        raise HTTPException(status_code=404, detail="Коммерческий анализ не найден")
+
+    proposals = (
+        db.query(CommercialProposalDB)
+        .filter(CommercialProposalDB.commercial_analysis_id == analysis_id)
+        .order_by(
+            CommercialProposalDB.version.desc(),
+            CommercialProposalDB.id.desc(),
+        )
+        .all()
+    )
+    return [_commercial_proposal_payload(db, proposal) for proposal in proposals]
+
+
+@app.get("/commercial/proposals/{proposal_id}")
+def get_commercial_proposal(
+    proposal_id: int,
+    db: Session = Depends(get_db),
+):
+    """Возвращает одну версию КП с сохранёнными снимками позиций."""
+
+    proposal = db.get(CommercialProposalDB, proposal_id)
+    if proposal is None:
+        raise HTTPException(status_code=404, detail="Версия коммерческого предложения не найдена")
+
+    return _commercial_proposal_payload(db, proposal)
+
+@app.get("/commercial/proposals/{proposal_id}/document")
+def export_commercial_proposal_document(
+    proposal_id: int,
+    db: Session = Depends(get_db),
+):
+    """Скачивает DOCX готовой неизменяемой версии КП."""
+
+    from fastapi.responses import FileResponse
+    from app.commercial.document_export import create_commercial_proposal_docx
+
+    proposal = db.get(CommercialProposalDB, proposal_id)
+    if proposal is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Версия коммерческого предложения не найдена",
+        )
+
+    if proposal.status != "Готово":
+        raise HTTPException(
+            status_code=409,
+            detail="Экспорт доступен только для готового коммерческого предложения",
+        )
+
+    analysis = db.get(CommercialAnalysisDB, proposal.commercial_analysis_id)
+    tender = db.get(TenderDB, analysis.tender_id) if analysis else None
+    if tender is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Тендер коммерческого предложения не найден",
+        )
+
+    items = (
+        db.query(CommercialProposalItemDB)
+        .filter(CommercialProposalItemDB.proposal_id == proposal.id)
+        .order_by(
+            CommercialProposalItemDB.position_number,
+            CommercialProposalItemDB.id,
+        )
+        .all()
+    )
+
+    if not items:
+        raise HTTPException(
+            status_code=409,
+            detail="В коммерческом предложении нет позиций",
+        )
+
+    output_path = create_commercial_proposal_docx(proposal, tender, items)
+    return FileResponse(
+        path=str(output_path),
+        filename=f"commercial_proposal_{proposal.id}_v{proposal.version}.docx",
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+
+@app.get("/commercial/proposals/{proposal_id}/spreadsheet")
+def export_commercial_proposal_spreadsheet(
+    proposal_id: int,
+    db: Session = Depends(get_db),
+):
+    """Скачивает XLSX готовой неизменяемой версии КП."""
+
+    from fastapi.responses import FileResponse
+    from app.commercial.document_export import create_commercial_proposal_xlsx
+
+    proposal = db.get(CommercialProposalDB, proposal_id)
+    if proposal is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Версия коммерческого предложения не найдена",
+        )
+    if proposal.status != "Готово":
+        raise HTTPException(
+            status_code=409,
+            detail="Экспорт доступен только для готового коммерческого предложения",
+        )
+
+    analysis = db.get(CommercialAnalysisDB, proposal.commercial_analysis_id)
+    tender = db.get(TenderDB, analysis.tender_id) if analysis else None
+    if tender is None:
+        raise HTTPException(status_code=404, detail="Тендер коммерческого предложения не найден")
+
+    items = (
+        db.query(CommercialProposalItemDB)
+        .filter(CommercialProposalItemDB.proposal_id == proposal.id)
+        .order_by(
+            CommercialProposalItemDB.position_number,
+            CommercialProposalItemDB.id,
+        )
+        .all()
+    )
+    if not items:
+        raise HTTPException(status_code=409, detail="В коммерческом предложении нет позиций")
+
+    output_path = create_commercial_proposal_xlsx(proposal, tender, items)
+    return FileResponse(
+        path=str(output_path),
+        filename=f"commercial_proposal_{proposal.id}_v{proposal.version}.xlsx",
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
 
 @app.get("/commercial/products/{product_id}/suppliers/{supplier_id}/price-history")
 def get_supplier_product_price_history(
