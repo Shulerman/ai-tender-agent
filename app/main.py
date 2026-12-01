@@ -1164,6 +1164,7 @@ def discover_eis_tenders(
     import httpx
 
     from app.tenders.eis_44fz import EIS44FZClient, import_results
+    from app.tenders.eis_documents import collect_documents_for_discovered_tenders
 
     if page < 1:
         raise HTTPException(status_code=422, detail="page must be greater than or equal to 1")
@@ -1181,12 +1182,14 @@ def discover_eis_tenders(
 
     created = sum(1 for _, status in saved if status == "created")
     updated = sum(1 for _, status in saved if status == "updated")
+    document_metrics = collect_documents_for_discovered_tenders(db, items, saved)
 
     return {
         "source": "ЕИС, 44-ФЗ",
         "found": len(items),
         "created": created,
         "updated": updated,
+        **document_metrics,
         "tender_ids": [tender.tender_id for tender, _ in saved],
     }
 
@@ -2675,6 +2678,7 @@ def discover_eis_tenders_by_active_queries(
     from datetime import datetime
     from app.database import TenderSearchRunDB, TenderSearchRunQueryDB
     from app.tenders.eis_44fz import EIS44FZClient, import_results
+    from app.tenders.eis_documents import collect_documents_for_discovered_tenders
 
     if triggered_by not in {"manual", "scheduled"}:
         raise HTTPException(
@@ -2700,7 +2704,16 @@ def discover_eis_tenders_by_active_queries(
     run_id = run.id
 
     results = []
-    totals = {"found": 0, "created": 0, "updated": 0}
+    totals = {
+        "found": 0,
+        "created": 0,
+        "updated": 0,
+        "documents_found": 0,
+        "documents_downloaded": 0,
+        "documents_failed": 0,
+        "documents_skipped": 0,
+        "tenders_document_collection_failed": 0,
+    }
     succeeded = 0
     failed = 0
 
@@ -2722,6 +2735,7 @@ def discover_eis_tenders_by_active_queries(
         try:
             items = EIS44FZClient().search(query=query_text, page=1)
             saved = import_results(db, items)
+            document_metrics = collect_documents_for_discovered_tenders(db, items, saved)
 
             created_count = sum(
                 status == "created" for _, status in saved
@@ -2741,6 +2755,8 @@ def discover_eis_tenders_by_active_queries(
             totals["found"] += len(items)
             totals["created"] += created_count
             totals["updated"] += updated_count
+            for metric_name, metric_value in document_metrics.items():
+                totals[metric_name] += metric_value
             succeeded += 1
 
             results.append({
@@ -2749,6 +2765,7 @@ def discover_eis_tenders_by_active_queries(
                 "found": len(items),
                 "created": created_count,
                 "updated": updated_count,
+                **document_metrics,
             })
 
         except (httpx.HTTPError, ValueError) as exc:

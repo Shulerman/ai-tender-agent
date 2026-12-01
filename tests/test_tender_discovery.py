@@ -50,6 +50,7 @@ def test_parse_search_results_normalizes_tender_fields():
         "law": "44-ФЗ",
         "customer": "ГБУЗ Тестовая больница",
         "price": 1234567.89,
+        "card_url": "https://zakupki.gov.ru/epz/order/notice/ea20/view/common-info.html?regNumber=0123456789012345678",
     }
     assert result[1]["tender_id"] == "9876543210987654321"
     assert result[1]["title"] == "Текущий ремонт помещений"
@@ -98,7 +99,9 @@ def test_price_parser(value, expected):
     assert _price(value) == expected
 
 
-def test_client_uses_44fz_search_parameters_and_parses_html():
+def test_client_uses_44fz_search_parameters_and_parses_html(monkeypatch):
+    import app.tenders.eis_44fz as eis_module
+    monkeypatch.setattr(eis_module, "_create_eis_ssl_context", lambda: True)
     requests = []
 
     def handler(request):
@@ -123,7 +126,10 @@ def test_client_uses_44fz_search_parameters_and_parses_html():
     assert requests[0].url.params["searchString"] == "медицинское оборудование"
 
 
-def test_client_rejects_non_html_response():
+def test_client_rejects_non_html_response(monkeypatch):
+    import app.tenders.eis_44fz as eis_module
+    monkeypatch.setattr(eis_module, "_create_eis_ssl_context", lambda: True)
+
     def handler(request):
         return httpx.Response(
             200,
@@ -201,6 +207,11 @@ def test_eis_discovery_api_imports_and_reports_results(monkeypatch):
         "found": 2,
         "created": 1,
         "updated": 1,
+        "documents_found": 0,
+        "documents_downloaded": 0,
+        "documents_failed": 0,
+        "documents_skipped": 0,
+        "tenders_document_collection_failed": 0,
         "tender_ids": ["101", "102"],
     }
     assert any(
@@ -239,6 +250,10 @@ def test_eis_discovery_api_maps_http_errors_to_bad_gateway(monkeypatch):
     assert error.value.status_code == 502
 
 def test_eis_ssl_context_trusts_ministry_root_ca():
+    from pathlib import Path
+    ca_file = Path(__file__).resolve().parents[1] / "certs" / "russian_trusted_root_ca.pem"
+    if not ca_file.is_file():
+        pytest.skip("Russian EIS root CA is not part of the source archive.")
     context = _create_eis_ssl_context()
     subjects = [str(item['subject']) for item in context.get_ca_certs()]
     assert any("Russian Trusted Root CA" in subject for subject in subjects)
