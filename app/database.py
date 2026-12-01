@@ -1,9 +1,11 @@
-﻿from pydantic_settings import BaseSettings, SettingsConfigDict
+﻿from datetime import datetime
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from sqlalchemy import (
     create_engine,
     Column,
     Integer,
+    Boolean,
     String,
     Float,
     DateTime,
@@ -62,6 +64,59 @@ class TenderDB(Base):
     application_end = Column(DateTime, nullable=True)
     price_procedure_date = Column(DateTime, nullable=True)
     results_date = Column(DateTime, nullable=True)
+
+
+class SearchQueryDB(Base):
+    __tablename__ = "tender_search_queries"
+
+    id = Column(Integer, primary_key=True, index=True)
+    query = Column(String(500), nullable=False, unique=True)
+    enabled = Column(Boolean, nullable=False, default=True, index=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class TenderSearchRunDB(Base):
+    __tablename__ = "tender_search_runs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    started_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    finished_at = Column(DateTime, nullable=True)
+    status = Column(String(20), nullable=False, default="running")
+    triggered_by = Column(String(20), nullable=False, default="manual")
+    queries_total = Column(Integer, nullable=False, default=0)
+    queries_succeeded = Column(Integer, nullable=False, default=0)
+    queries_failed = Column(Integer, nullable=False, default=0)
+    found = Column(Integer, nullable=False, default=0)
+    created = Column(Integer, nullable=False, default=0)
+    updated = Column(Integer, nullable=False, default=0)
+
+
+class TenderSearchRunQueryDB(Base):
+    __tablename__ = "tender_search_run_queries"
+
+    id = Column(Integer, primary_key=True, index=True)
+    run_id = Column(
+        Integer,
+        ForeignKey("tender_search_runs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    search_query_id = Column(
+        Integer,
+        ForeignKey("tender_search_queries.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    query_text = Column(String(500), nullable=False)
+    status = Column(String(20), nullable=False, default="running")
+    started_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    finished_at = Column(DateTime, nullable=True)
+    found = Column(Integer, nullable=False, default=0)
+    created = Column(Integer, nullable=False, default=0)
+    updated = Column(Integer, nullable=False, default=0)
+    error_type = Column(String(100), nullable=True)
+    error_message = Column(Text, nullable=True)
 
 
 class LegalActDB(Base):

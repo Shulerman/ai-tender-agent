@@ -17,7 +17,7 @@ from fastapi import (
 from sqlalchemy.orm import Session
 
 from app.tenders.models import Tender
-from app.database import SessionLocal, TenderDB
+from app.database import SessionLocal, TenderDB, SearchQueryDB
 
 from app.documents.storage import save_document
 from app.documents.extraction_service import extract_document_content
@@ -1153,6 +1153,42 @@ def reassign_supplier_product_mapping(
         "updated_at": mapping.updated_at,
     }
 
+
+@app.post("/tenders/discovery/eis-44fz")
+def discover_eis_tenders(
+    query: str | None = None,
+    page: int = 1,
+    db: Session = Depends(get_db),
+):
+    from fastapi import HTTPException
+    import httpx
+
+    from app.tenders.eis_44fz import EIS44FZClient, import_results
+
+    if page < 1:
+        raise HTTPException(status_code=422, detail="page must be greater than or equal to 1")
+
+    try:
+        items = EIS44FZClient().search(query=query, page=page)
+        saved = import_results(db, items)
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"ЕИС недоступна или вернула ошибку HTTP: {type(exc).__name__}",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    created = sum(1 for _, status in saved if status == "created")
+    updated = sum(1 for _, status in saved if status == "updated")
+
+    return {
+        "source": "ЕИС, 44-ФЗ",
+        "found": len(items),
+        "created": created,
+        "updated": updated,
+        "tender_ids": [tender.tender_id for tender, _ in saved],
+    }
 
 @app.post("/tenders")
 def create_tender(
@@ -2559,3 +2595,291 @@ def read_commercial_match_evidence_verifications(
         }
         for item in items
     ]
+
+
+@app.post("/tenders/discovery/queries", status_code=201)
+def create_eis_search_query(payload: dict, db: Session = Depends(get_db)):
+    query = payload.get("query")
+    if not isinstance(query, str) or not query.strip() or len(query.strip()) > 500:
+        raise HTTPException(status_code=422, detail="query must contain 1 to 500 characters")
+    normalized = query.strip()
+    if any(item.query.casefold() == normalized.casefold()
+           for item in db.query(SearchQueryDB).all()):
+        raise HTTPException(status_code=409, detail="Search query already exists")
+    item = SearchQueryDB(query=normalized, enabled=True)
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    return {
+        "id": item.id, "query": item.query, "enabled": item.enabled,
+        "created_at": item.created_at, "updated_at": item.updated_at,
+    }
+
+
+@app.get("/tenders/discovery/queries")
+def list_eis_search_queries(db: Session = Depends(get_db)):
+    return [
+        {
+            "id": item.id, "query": item.query, "enabled": item.enabled,
+            "created_at": item.created_at, "updated_at": item.updated_at,
+        }
+        for item in db.query(SearchQueryDB).order_by(SearchQueryDB.id).all()
+    ]
+
+
+@app.patch("/tenders/discovery/queries/{query_id}")
+def update_eis_search_query(query_id: int, payload: dict, db: Session = Depends(get_db)):
+    if not payload or set(payload) - {"query", "enabled"}:
+        raise HTTPException(status_code=422, detail="Only query and enabled fields can be updated")
+    item = db.get(SearchQueryDB, query_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Search query not found")
+    if "query" in payload:
+        value = payload["query"]
+        if not isinstance(value, str) or not value.strip() or len(value.strip()) > 500:
+            raise HTTPException(status_code=422, detail="query must contain 1 to 500 characters")
+        value = value.strip()
+        if any(other.id != item.id and other.query.casefold() == value.casefold()
+               for other in db.query(SearchQueryDB).all()):
+            raise HTTPException(status_code=409, detail="Search query already exists")
+        item.query = value
+    if "enabled" in payload:
+        if not isinstance(payload["enabled"], bool):
+            raise HTTPException(status_code=422, detail="enabled must be a boolean")
+        item.enabled = payload["enabled"]
+    item.updated_at = datetime.utcnow()
+    db.commit()
+    db.refresh(item)
+    return {
+        "id": item.id, "query": item.query, "enabled": item.enabled,
+        "created_at": item.created_at, "updated_at": item.updated_at,
+    }
+
+
+@app.delete("/tenders/discovery/queries/{query_id}")
+def delete_eis_search_query(query_id: int, db: Session = Depends(get_db)):
+    item = db.get(SearchQueryDB, query_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Search query not found")
+    db.delete(item)
+    db.commit()
+    return {"deleted": True, "id": query_id}
+
+
+@app.post("/tenders/discovery/eis-44fz/active")
+def discover_eis_tenders_by_active_queries(
+    db: Session = Depends(get_db),
+    triggered_by: str = "manual",
+):
+    import httpx
+    from datetime import datetime
+    from app.database import TenderSearchRunDB, TenderSearchRunQueryDB
+    from app.tenders.eis_44fz import EIS44FZClient, import_results
+
+    if triggered_by not in {"manual", "scheduled"}:
+        raise HTTPException(
+            status_code=422,
+            detail="triggered_by must be manual or scheduled",
+        )
+
+    queries = (
+        db.query(SearchQueryDB)
+        .filter(SearchQueryDB.enabled.is_(True))
+        .order_by(SearchQueryDB.id)
+        .all()
+    )
+
+    run = TenderSearchRunDB(
+        status="running",
+        triggered_by=triggered_by,
+        queries_total=len(queries),
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    run_id = run.id
+
+    results = []
+    totals = {"found": 0, "created": 0, "updated": 0}
+    succeeded = 0
+    failed = 0
+
+    for saved_query in queries:
+        query_id = saved_query.id
+        query_text = saved_query.query
+
+        query_run = TenderSearchRunQueryDB(
+            run_id=run_id,
+            search_query_id=query_id,
+            query_text=query_text,
+            status="running",
+        )
+        db.add(query_run)
+        db.commit()
+        db.refresh(query_run)
+        query_run_id = query_run.id
+
+        try:
+            items = EIS44FZClient().search(query=query_text, page=1)
+            saved = import_results(db, items)
+
+            created_count = sum(
+                status == "created" for _, status in saved
+            )
+            updated_count = sum(
+                status == "updated" for _, status in saved
+            )
+
+            query_run = db.get(TenderSearchRunQueryDB, query_run_id)
+            query_run.status = "completed"
+            query_run.finished_at = datetime.utcnow()
+            query_run.found = len(items)
+            query_run.created = created_count
+            query_run.updated = updated_count
+            db.commit()
+
+            totals["found"] += len(items)
+            totals["created"] += created_count
+            totals["updated"] += updated_count
+            succeeded += 1
+
+            results.append({
+                "query_id": query_id,
+                "query": query_text,
+                "found": len(items),
+                "created": created_count,
+                "updated": updated_count,
+            })
+
+        except (httpx.HTTPError, ValueError) as exc:
+            db.rollback()
+            query_run = db.get(TenderSearchRunQueryDB, query_run_id)
+            if query_run is None:
+                raise
+
+            query_run.status = "failed"
+            query_run.finished_at = datetime.utcnow()
+            query_run.error_type = type(exc).__name__
+            query_run.error_message = str(exc)[:1000]
+            db.commit()
+
+            failed += 1
+            results.append({
+                "query_id": query_id,
+                "query": query_text,
+                "error": type(exc).__name__,
+            })
+
+    run = db.get(TenderSearchRunDB, run_id)
+    run.finished_at = datetime.utcnow()
+    run.queries_succeeded = succeeded
+    run.queries_failed = failed
+    run.found = totals["found"]
+    run.created = totals["created"]
+    run.updated = totals["updated"]
+
+    if failed == 0:
+        run.status = "completed"
+    elif succeeded == 0:
+        run.status = "failed"
+    else:
+        run.status = "partial"
+
+    db.commit()
+
+    return {
+        "run_id": run.id,
+        "status": run.status,
+        "source": "ЕИС, 44-ФЗ",
+        "triggered_by": run.triggered_by,
+        "queries_processed": len(queries),
+        **totals,
+        "results": results,
+    }
+
+
+@app.get("/tenders/discovery/runs")
+def list_tender_search_runs(
+    limit: int = 20,
+    db: Session = Depends(get_db),
+):
+    from app.database import TenderSearchRunDB
+
+    if limit < 1 or limit > 100:
+        raise HTTPException(
+            status_code=422,
+            detail="limit must be between 1 and 100",
+        )
+
+    runs = (
+        db.query(TenderSearchRunDB)
+        .order_by(TenderSearchRunDB.id.desc())
+        .limit(limit)
+        .all()
+    )
+
+    return [
+        {
+            "id": item.id,
+            "started_at": item.started_at,
+            "finished_at": item.finished_at,
+            "status": item.status,
+            "triggered_by": item.triggered_by,
+            "queries_total": item.queries_total,
+            "queries_succeeded": item.queries_succeeded,
+            "queries_failed": item.queries_failed,
+            "found": item.found,
+            "created": item.created,
+            "updated": item.updated,
+        }
+        for item in runs
+    ]
+
+
+@app.get("/tenders/discovery/runs/{run_id}")
+def read_tender_search_run(
+    run_id: int,
+    db: Session = Depends(get_db),
+):
+    from app.database import TenderSearchRunDB, TenderSearchRunQueryDB
+
+    run = db.get(TenderSearchRunDB, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Search run not found")
+
+    query_runs = (
+        db.query(TenderSearchRunQueryDB)
+        .filter(TenderSearchRunQueryDB.run_id == run_id)
+        .order_by(TenderSearchRunQueryDB.id)
+        .all()
+    )
+
+    return {
+        "id": run.id,
+        "started_at": run.started_at,
+        "finished_at": run.finished_at,
+        "status": run.status,
+        "triggered_by": run.triggered_by,
+        "queries_total": run.queries_total,
+        "queries_succeeded": run.queries_succeeded,
+        "queries_failed": run.queries_failed,
+        "found": run.found,
+        "created": run.created,
+        "updated": run.updated,
+        "queries": [
+            {
+                "id": item.id,
+                "search_query_id": item.search_query_id,
+                "query": item.query_text,
+                "status": item.status,
+                "started_at": item.started_at,
+                "finished_at": item.finished_at,
+                "found": item.found,
+                "created": item.created,
+                "updated": item.updated,
+                "error_type": item.error_type,
+                "error_message": item.error_message,
+            }
+            for item in query_runs
+        ],
+    }
