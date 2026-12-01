@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     Column,
+    Boolean,
     Integer,
     String,
     Text,
@@ -186,6 +187,111 @@ class TenderRequirementDB(Base):
         default="Не проверено",
         index=True,
     )
+
+    created_at = Column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+
+class EISTenderDocumentDB(Base):
+    """Документ из карточки закупки в ЕИС."""
+
+    __tablename__ = "eis_tender_documents"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "tender_registry_number",
+            "source_document_id",
+            name="uq_eis_tender_document_source",
+        ),
+        Index("ix_eis_tender_documents_registry_number", "tender_registry_number"),
+        Index("ix_eis_tender_documents_source_document_id", "source_document_id"),
+        Index("ix_eis_tender_documents_is_available", "is_available"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    tender_id = Column(
+        Integer,
+        ForeignKey("tenders.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    tender_registry_number = Column(String(50), nullable=False)
+    source_document_id = Column(String(255), nullable=False)
+
+    title = Column(Text, nullable=False)
+    document_url = Column(Text, nullable=False)
+    document_type = Column(String(100), nullable=True)
+    published_at = Column(DateTime, nullable=True)
+
+    is_available = Column(Boolean, nullable=False, default=True, server_default="1")
+    first_seen_at = Column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+    last_seen_at = Column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+
+    metadata_json = Column(JSON, nullable=True)
+
+    created_at = Column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+    updated_at = Column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc).replace(tzinfo=None),
+        onupdate=lambda: datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+
+
+class EISTenderDocumentVersionDB(Base):
+    """Неизменяемая запись о конкретной версии документа ЕИС."""
+
+    __tablename__ = "eis_tender_document_versions"
+
+    __table_args__ = (
+        Index("ix_eis_tender_document_versions_content_hash", "content_hash"),
+        Index("ix_eis_tender_document_versions_download_status", "download_status"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    eis_document_id = Column(
+        Integer,
+        ForeignKey("eis_tender_documents.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    source_revision_id = Column(String(255), nullable=True)
+    revision_url = Column(Text, nullable=True)
+
+    content_hash = Column(String(64), nullable=True)
+    file_path = Column(Text, nullable=True)
+    detected_extension = Column(String(10), nullable=True)
+    size_bytes = Column(Integer, nullable=True)
+
+    download_status = Column(String(30), nullable=False, default="pending")
+    download_error = Column(Text, nullable=True)
+    downloaded_at = Column(DateTime, nullable=True)
+
+    tender_document_id = Column(
+        Integer,
+        ForeignKey("tender_documents.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    metadata_json = Column(JSON, nullable=True)
 
     created_at = Column(
         DateTime,
