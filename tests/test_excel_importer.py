@@ -131,6 +131,28 @@ def test_parse_price_list(price_list_file):
     assert first_item["verification_status"] == "Не проверено"
 
 
+def test_parse_delivery_terms_from_excel(tmp_path):
+    file_path = tmp_path / "delivery_terms.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["Наименование", "Цена", "Срок поставки", "Тип дней", "Начало отсчёта"])
+    sheet.append(["Товар А", 100, 5, "Рабочие дни", "После получения заявки"])
+    sheet.append(["Товар Б", 200, 7, "календарных", "неоднозначное условие"])
+    workbook.save(file_path)
+    workbook.close()
+
+    result = parse_price_list(file_path, column_mapping={
+        "name": 1, "price": 2, "delivery_time_days": 3,
+        "delivery_time_day_type": 4, "delivery_start_event": 5,
+    })
+
+    assert result["imported_count"] == 2
+    assert result["items"][0]["delivery_time_day_type"] == "рабочие"
+    assert result["items"][0]["delivery_start_event"] == "после получения заявки"
+    assert result["items"][1]["delivery_time_day_type"] == "календарные"
+    assert result["items"][1]["delivery_start_event"] == "не указано"
+
+
 def test_parse_decimal_with_comma(price_list_file):
     result = parse_price_list(
         price_list_file,

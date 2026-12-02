@@ -3,7 +3,10 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import re
 
+from .delivery import normalize_delivery_start_event
 from openpyxl import load_workbook
+
+from app.commercial.delivery import normalize_delivery_start_event
 
 
 FIELD_ALIASES = {
@@ -72,6 +75,14 @@ FIELD_ALIASES = {
         "доставка дней",
         "срок доставки",
         "delivery time",
+    ],
+    "delivery_time_day_type": [
+        "тип дней", "рабочие или календарные дни", "дни поставки",
+        "delivery day type",
+    ],
+    "delivery_start_event": [
+        "начало отсчёта", "начало отсчета", "срок поставки отсчитывается от",
+        "отсчёт срока", "отсчет срока", "delivery start event",
     ],
 }
 
@@ -532,6 +543,12 @@ def parse_price_list(
                     row,
                     column_mapping.get("delivery_time_days"),
                 )
+                delivery_day_type_value = _get_cell_value(
+                    row, column_mapping.get("delivery_time_day_type")
+                )
+                delivery_start_event_value = _get_cell_value(
+                    row, column_mapping.get("delivery_start_event")
+                )
 
                 quantity = _parse_decimal(
                     quantity_value,
@@ -567,6 +584,19 @@ def parse_price_list(
                         "Код валюты должен состоять из трёх символов"
                     )
 
+                day_type_raw = str(delivery_day_type_value or "").strip().casefold()
+                day_type_aliases = {
+                    "рабочие": "рабочие", "рабочих": "рабочие",
+                    "рабочие дни": "рабочие", "рабочий день": "рабочие",
+                    "календарные": "календарные", "календарных": "календарные",
+                    "календарные дни": "календарные", "календарный день": "календарные",
+                }
+                delivery_day_type = day_type_aliases.get(day_type_raw, "не указано")
+                delivery_start_event = (
+                    normalize_delivery_start_event(delivery_start_event_value)
+                    or "не указано"
+                )
+
                 imported_rows.append({
                     "source_row": row_number,
                     "source_file": path.name,
@@ -592,6 +622,8 @@ def parse_price_list(
                     "available_quantity": quantity,
                     "valid_until": valid_until,
                     "delivery_time_days": delivery_days,
+                    "delivery_time_day_type": delivery_day_type,
+                    "delivery_start_event": delivery_start_event,
                     "verification_status": "Не проверено",
                 })
 

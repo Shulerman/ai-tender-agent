@@ -398,6 +398,8 @@ def import_price_list(
                 available_quantity=item.get("available_quantity"),
                 availability_status=None,
                 delivery_time_days=item.get("delivery_time_days"),
+                delivery_time_day_type=import_row.delivery_time_day_type,
+                delivery_start_event=import_row.delivery_start_event,
                 received_at=now,
                 valid_until=item.get("valid_until"),
                 source_type="Excel",
@@ -558,6 +560,12 @@ def match_import_row(
                         "товаром каталога. Изменение связи требует "
                         "отдельного подтверждения."
                     )
+
+                mapping.supplier_article_number = str(
+                    import_row.source_article_number
+                )
+                mapping.supplier_product_name = import_row.source_name
+                mapping.updated_at = datetime.now()
             else:
                 now = datetime.now()
                 mapping = SupplierProductMappingDB(

@@ -1811,3 +1811,167 @@ def test_api_rejects_manual_offer_verification_status(client, db):
     )
 
     assert response.status_code == 422
+
+def test_commercial_offer_detail_api_returns_offer(client, db):
+    offer, supplier, product = create_api_offer(db)
+
+    response = client.get(f"/commercial/offers/{offer.id}")
+
+    assert response.status_code == 200
+    item = response.json()
+    assert item["id"] == offer.id
+    assert item["supplier_id"] == supplier.id
+    assert item["product_id"] == product.id
+    assert item["supplier_name"] == supplier.name
+    assert item["product_name"] == product.name
+    assert item["verification_status"] == "Не проверено"
+    assert float(item["price"]) == 150.0
+    assert item["freshness_status"] == "Срок не указан"
+    assert item["freshness_warning"] is None
+
+
+def test_commercial_offer_detail_api_returns_404_for_missing_offer(client):
+    response = client.get("/commercial/offers/999999")
+
+    assert response.status_code == 404
+
+def test_supplier_product_price_history_returns_complete_offer_conditions(client, db):
+    offer, supplier, product = create_api_offer(db)
+    offer.delivery_time_days = 5
+    offer.delivery_time_day_type = "рабочие"
+    offer.delivery_start_event = "с момента оплаты"
+    offer.delivery_cost = 350
+    offer.payment_terms = "Предоплата 50%"
+    offer.notes = "Поставка одной партией"
+    offer.source_type = "excel"
+    offer.source_reference = "price-list-2026.xlsx"
+    db.commit()
+
+    response = client.get(
+        f"/commercial/products/{product.id}/suppliers/{supplier.id}/price-history"
+    )
+
+    assert response.status_code == 200
+    item = next(row for row in response.json() if row["id"] == offer.id)
+    assert item["delivery_time_days"] == 5
+    assert item["delivery_time_day_type"] == "рабочие"
+    assert item["delivery_start_event"] == "с момента оплаты"
+    assert float(item["delivery_cost"]) == 350.0
+    assert item["payment_terms"] == "Предоплата 50%"
+    assert item["notes"] == "Поставка одной партией"
+    assert item["source_type"] == "excel"
+    assert item["source_reference"] == "price-list-2026.xlsx"
+
+def test_commercial_offer_reverification_preserves_append_only_history(client, db):
+    offer, _, _ = create_api_offer(db)
+    url = f"/commercial/offers/{offer.id}/verification"
+
+    first = client.post(
+        url,
+        json={
+            "verification_status": "Подтверждено",
+            "verified_by": "Проверяющий 1",
+            "notes": "Первичная проверка",
+        },
+    )
+    assert first.status_code == 200
+    assert first.json()["verification_status"] == "Подтверждено"
+
+    second = client.post(
+        url,
+        json={
+            "verification_status": "Отклонено",
+            "verified_by": "Проверяющий 2",
+            "notes": "Поставщик не подтвердил наличие",
+        },
+    )
+    assert second.status_code == 200
+    assert second.json()["verification_status"] == "Отклонено"
+
+    db.refresh(offer)
+    assert offer.verification_status == "Отклонено"
+
+    history = client.get(
+        f"/commercial/offers/{offer.id}/verifications"
+    )
+    assert history.status_code == 200
+    records = history.json()
+
+    assert len(records) == 2
+    assert records[0]["verification_status"] == "Отклонено"
+    assert records[0]["verified_by"] == "Проверяющий 2"
+    assert records[0]["notes"] == "Поставщик не подтвердил наличие"
+    assert records[1]["verification_status"] == "Подтверждено"
+    assert records[1]["verified_by"] == "Проверяющий 1"
+    assert records[1]["notes"] == "Первичная проверка"
+
+def test_supplier_product_mappings_list_api(client, db):
+    token = uuid.uuid4().hex
+    supplier = SupplierDB(name=f"Mapping list supplier {token}")
+    product = ProductDB(
+        name=f"Catalog product {token}",
+        article_number=f"CAT-{token}",
+        unit="шт",
+    )
+    db.add_all([supplier, product])
+    db.commit()
+    db.refresh(supplier)
+    db.refresh(product)
+
+    now = datetime.now()
+    mapping = SupplierProductMappingDB(
+        supplier_id=supplier.id,
+        supplier_article_number=f"SUP-{token}",
+        normalized_supplier_article_number=f"sup-{token}",
+        product_id=product.id,
+        supplier_product_name=f"Supplier item {token}",
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(mapping)
+    db.commit()
+    db.refresh(mapping)
+
+    response = client.get(
+        f"/commercial/suppliers/{supplier.id}/product-mappings"
+    )
+
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert len(result) == 1
+    item = result[0]
+    assert item["id"] == mapping.id
+    assert item["supplier_id"] == supplier.id
+    assert item["supplier_name"] == supplier.name
+    assert item["supplier_article_number"] == mapping.supplier_article_number
+    assert item["normalized_supplier_article_number"] == (
+        mapping.normalized_supplier_article_number
+    )
+    assert item["supplier_product_name"] == mapping.supplier_product_name
+    assert item["product_id"] == product.id
+    assert item["product_name"] == product.name
+    assert item["product_article_number"] == product.article_number
+    assert item["product_unit"] == product.unit
+
+
+def test_supplier_product_mappings_list_api_empty(client, db):
+    supplier = SupplierDB(name=f"Empty mapping supplier {uuid.uuid4().hex}")
+    db.add(supplier)
+    db.commit()
+    db.refresh(supplier)
+
+    response = client.get(
+        f"/commercial/suppliers/{supplier.id}/product-mappings"
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == []
+
+
+def test_supplier_product_mappings_list_api_missing_supplier(client):
+    response = client.get(
+        "/commercial/suppliers/99999999/product-mappings"
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Поставщик не найден"

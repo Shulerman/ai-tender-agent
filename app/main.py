@@ -1085,6 +1085,46 @@ def manually_match_import_row(
         "result": result,
     }
 
+@app.get("/commercial/suppliers/{supplier_id}/product-mappings")
+def list_supplier_product_mappings(
+    supplier_id: int,
+    db: Session = Depends(get_db),
+):
+    """Возвращает постоянные сопоставления артикулов поставщика с каталогом."""
+
+    supplier = db.get(SupplierDB, supplier_id)
+    if supplier is None:
+        raise HTTPException(status_code=404, detail="Поставщик не найден")
+
+    rows = (
+        db.query(SupplierProductMappingDB, ProductDB)
+        .join(ProductDB, ProductDB.id == SupplierProductMappingDB.product_id)
+        .filter(SupplierProductMappingDB.supplier_id == supplier_id)
+        .order_by(SupplierProductMappingDB.id.asc())
+        .all()
+    )
+
+    return [
+        {
+            "id": mapping.id,
+            "supplier_id": mapping.supplier_id,
+            "supplier_name": supplier.name,
+            "supplier_article_number": mapping.supplier_article_number,
+            "normalized_supplier_article_number": (
+                mapping.normalized_supplier_article_number
+            ),
+            "supplier_product_name": mapping.supplier_product_name,
+            "product_id": product.id,
+            "product_name": product.name,
+            "product_article_number": product.article_number,
+            "product_unit": product.unit,
+            "created_at": mapping.created_at,
+            "updated_at": mapping.updated_at,
+        }
+        for mapping, product in rows
+    ]
+
+
 @app.put("/commercial/suppliers/{supplier_id}/product-mappings/{mapping_id}")
 def reassign_supplier_product_mapping(
     supplier_id: int,
@@ -2367,9 +2407,13 @@ def get_supplier_product_price_history(
             "valid_until": offer.valid_until,
             "verification_status": offer.verification_status,
             "delivery_time_days": offer.delivery_time_days,
+            "delivery_time_day_type": offer.delivery_time_day_type,
+            "delivery_start_event": offer.delivery_start_event,
             "delivery_cost": offer.delivery_cost,
             "payment_terms": offer.payment_terms,
+            "notes": offer.notes,
             "source_type": offer.source_type,
+            "source_reference": offer.source_reference,
             "freshness_status": freshness_status,
             "freshness_warning": (
                 "Требуется уточнить у поставщика актуальность цены и наличия"
@@ -2436,6 +2480,43 @@ def list_commercial_offers(
         }
         for offer in offers
     ]
+
+
+@app.get("/commercial/offers/{offer_id}")
+def get_commercial_offer(offer_id: int, db: Session = Depends(get_db)):
+    """Возвращает карточку одного предложения поставщика."""
+    offer = db.query(SupplierOfferDB).filter(
+        SupplierOfferDB.id == offer_id
+    ).first()
+    if offer is None:
+        raise HTTPException(status_code=404, detail="Предложение не найдено")
+
+    supplier = db.query(SupplierDB).filter(
+        SupplierDB.id == offer.supplier_id
+    ).first()
+    product = db.query(ProductDB).filter(
+        ProductDB.id == offer.product_id
+    ).first()
+
+    now = datetime.now()
+    expired = offer.valid_until is not None and offer.valid_until < now
+
+    return {
+        column.name: getattr(offer, column.name)
+        for column in SupplierOfferDB.__table__.columns
+    } | {
+        "supplier_name": supplier.name if supplier else None,
+        "product_name": product.name if product else None,
+        "freshness_status": (
+            "Требуется перепроверка" if expired
+            else "Срок не указан" if offer.valid_until is None
+            else "Не просрочено"
+        ),
+        "freshness_warning": (
+            "Требуется уточнить у поставщика актуальность цены и наличия"
+            if expired else None
+        ),
+    }
 
 
 
