@@ -341,3 +341,195 @@ def test_automatic_proposal_skips_offer_with_excessive_delivery_time(db):
         issue["code"] == "DELIVERY_TIME_NOT_CONFIRMED"
         for issue in proposal.issues
     )
+
+
+def _assert_commercial_proposal_issue(proposal, expected_code):
+    assert proposal.status == "Неполное"
+    assert any(issue.get("code") == expected_code for issue in proposal.issues)
+
+
+def _latest_offer_verification(db, offer):
+    return (
+        db.query(SupplierOfferVerificationDB)
+        .filter(SupplierOfferVerificationDB.offer_id == offer.id)
+        .order_by(
+            SupplierOfferVerificationDB.verified_at.desc(),
+            SupplierOfferVerificationDB.id.desc(),
+        )
+        .first()
+    )
+
+
+def _latest_evidence_verification(db, match):
+    return (
+        db.query(CommercialMatchEvidenceVerificationDB)
+        .filter(
+            CommercialMatchEvidenceVerificationDB.commercial_match_id == match.id
+        )
+        .order_by(
+            CommercialMatchEvidenceVerificationDB.verified_at.desc(),
+            CommercialMatchEvidenceVerificationDB.id.desc(),
+        )
+        .first()
+    )
+
+
+def test_manual_proposal_rejects_potential_match(db):
+    analysis, tender_analysis, requirement, product, offer, match = scenario(db)
+    match.match_status = "Потенциальный аналог"
+    db.commit()
+
+    proposal = create_commercial_proposal_version(
+        db, analysis.id, tender_analysis.id, {requirement.id: match.id}
+    )
+
+    _assert_commercial_proposal_issue(proposal, "TECHNICAL_MISMATCH")
+
+
+def test_manual_proposal_rejects_unconfirmed_match_evidence_status(db):
+    analysis, tender_analysis, requirement, product, offer, match = scenario(db)
+    match.evidence_status = "Не подтверждено"
+    db.commit()
+
+    proposal = create_commercial_proposal_version(
+        db, analysis.id, tender_analysis.id, {requirement.id: match.id}
+    )
+
+    _assert_commercial_proposal_issue(proposal, "EVIDENCE_NOT_CONFIRMED")
+
+
+def test_manual_proposal_rejects_latest_declined_evidence_verification(db):
+    analysis, tender_analysis, requirement, product, offer, match = scenario(db)
+    verification = _latest_evidence_verification(db, match)
+    assert verification is not None
+    verification.verification_status = "Отклонено"
+    db.commit()
+
+    proposal = create_commercial_proposal_version(
+        db, analysis.id, tender_analysis.id, {requirement.id: match.id}
+    )
+
+    _assert_commercial_proposal_issue(proposal, "EVIDENCE_NOT_CONFIRMED")
+
+
+def test_manual_proposal_rejects_unconfirmed_supplier_offer(db):
+    analysis, tender_analysis, requirement, product, offer, match = scenario(db)
+    offer.verification_status = "Не проверено"
+    db.commit()
+
+    proposal = create_commercial_proposal_version(
+        db, analysis.id, tender_analysis.id, {requirement.id: match.id}
+    )
+
+    _assert_commercial_proposal_issue(proposal, "PRICE_NOT_VERIFIED")
+    assert any(
+        "Предложение поставщика не подтверждено" in issue.get("message", "")
+        for issue in proposal.issues
+    )
+
+
+def test_manual_proposal_rejects_expired_supplier_offer(db):
+    analysis, tender_analysis, requirement, product, offer, match = scenario(db)
+    offer.valid_until = datetime.now() - timedelta(days=1)
+    db.commit()
+
+    proposal = create_commercial_proposal_version(
+        db, analysis.id, tender_analysis.id, {requirement.id: match.id}
+    )
+
+    _assert_commercial_proposal_issue(proposal, "PRICE_NOT_VERIFIED")
+    assert any(
+        "Срок действия предложения истёк" in issue.get("message", "")
+        for issue in proposal.issues
+    )
+
+
+def test_automatic_proposal_skips_potential_match(db):
+    analysis, tender_analysis, requirement, product, offer, match = scenario(db)
+    match.match_status = "Потенциальный аналог"
+    db.commit()
+
+    proposal = create_commercial_proposal_version(
+        db, analysis.id, tender_analysis.id, selection_mode="automatic"
+    )
+
+    _assert_commercial_proposal_issue(proposal, "NO_CONFIRMED_FULL_MATCH")
+
+
+def test_automatic_proposal_skips_latest_declined_evidence_verification(db):
+    analysis, tender_analysis, requirement, product, offer, match = scenario(db)
+    verification = _latest_evidence_verification(db, match)
+    assert verification is not None
+    verification.verification_status = "Отклонено"
+    db.commit()
+
+    proposal = create_commercial_proposal_version(
+        db, analysis.id, tender_analysis.id, selection_mode="automatic"
+    )
+
+    _assert_commercial_proposal_issue(proposal, "NO_CONFIRMED_FULL_MATCH")
+
+
+def test_automatic_proposal_skips_latest_declined_supplier_verification(db):
+    analysis, tender_analysis, requirement, product, offer, match = scenario(db)
+    verification = _latest_offer_verification(db, offer)
+    assert verification is not None
+    verification.verification_status = "Отклонено"
+    db.commit()
+
+    proposal = create_commercial_proposal_version(
+        db, analysis.id, tender_analysis.id, selection_mode="automatic"
+    )
+
+    _assert_commercial_proposal_issue(proposal, "NO_ELIGIBLE_OFFER")
+
+
+def test_automatic_proposal_skips_expired_supplier_offer(db):
+    analysis, tender_analysis, requirement, product, offer, match = scenario(db)
+    offer.valid_until = datetime.now() - timedelta(days=1)
+    db.commit()
+
+    proposal = create_commercial_proposal_version(
+        db, analysis.id, tender_analysis.id, selection_mode="automatic"
+    )
+
+    _assert_commercial_proposal_issue(proposal, "NO_ELIGIBLE_OFFER")
+
+def test_automatic_proposal_selects_lowest_landed_cost_not_lowest_unit_price(db):
+    analysis, tender_analysis, requirement, product, best_offer, _ = scenario(db)
+
+    more_expensive_delivery = SupplierOfferDB(
+        supplier_id=best_offer.supplier_id,
+        product_id=product.id,
+        price=90,
+        currency="RUB",
+        unit="шт.",
+        available_quantity=10,
+        availability_status="В наличии",
+        delivery_cost=80,
+        received_at=datetime.now(),
+        valid_until=datetime.now() + timedelta(days=7),
+        source_type="manual",
+        verification_status="Подтверждено",
+    )
+    db.add(more_expensive_delivery)
+    db.flush()
+    db.add(SupplierOfferVerificationDB(
+        offer_id=more_expensive_delivery.id,
+        verification_status="Подтверждено",
+        verified_at=datetime.now(),
+        verified_by="tester",
+    ))
+    db.commit()
+
+    proposal = create_commercial_proposal_version(
+        db, analysis.id, tender_analysis.id, selection_mode="automatic"
+    )
+    item = db.query(CommercialProposalItemDB).filter_by(
+        proposal_id=proposal.id
+    ).one()
+
+    assert more_expensive_delivery.price < best_offer.price
+    assert item.offer_id == best_offer.id
+    assert proposal.status == "Готово"
+    assert proposal.total_amount == 250
