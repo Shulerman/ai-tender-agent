@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Position = 0)]
     [ValidateSet("help", "context", "inspect", "check", "test", "smart", "smart-preview", "apply", "full", "status", "diff", "commit")]
     [string]$Command = "help",
@@ -315,7 +315,7 @@ print(json.dumps({"matches": matches}, ensure_ascii=False))
             Invoke-PreparedTargetedTests -TestPaths $Paths
         }
         "smart" {
-            $trackedChanged = @(
+            $trackedCandidates = @(
                 & git.exe diff --name-only HEAD
             )
             if ($LASTEXITCODE -ne 0) {
@@ -327,8 +327,9 @@ print(json.dumps({"matches": matches}, ensure_ascii=False))
                 throw "Could not detect untracked application and test files."
             }
 
-            $untrackedCode = @(
-                $untrackedCandidates | Where-Object {
+            $allCandidates = @($trackedCandidates) + @($untrackedCandidates)
+            $changedFiles = @(
+                $allCandidates | Where-Object {
                     $isAppOrTestPython = (
                         ($_ -match '^app/.+\.py$') -or
                         ($_ -match '^tests/.+\.py$')
@@ -346,13 +347,8 @@ print(json.dumps({"matches": matches}, ensure_ascii=False))
                         $isCiConfig
                     )
                     $isRelevant -and -not $isBackup
-                }
+                } | Sort-Object -Unique
             )
-
-            $allChangedFiles = @()
-            $allChangedFiles += $trackedChanged
-            $allChangedFiles += $untrackedCode
-            $changedFiles = @($allChangedFiles | Sort-Object -Unique)
 
             $selectedTests = @()
             $fullRequired = $false
