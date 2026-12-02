@@ -290,6 +290,32 @@ def import_price_list(
                         product = None
                 else:
                     product = mapped_product
+
+                if product is not None:
+                    latest_supplier_article = (
+                        item.get("source_article_number")
+                        or item.get("article_number")
+                    )
+                    latest_supplier_name = (
+                        item.get("source_name") or item.get("name")
+                    )
+                    mapping_changed = False
+
+                    if latest_supplier_article is not None:
+                        latest_supplier_article = str(latest_supplier_article)
+                        if mapping.supplier_article_number != latest_supplier_article:
+                            mapping.supplier_article_number = latest_supplier_article
+                            mapping_changed = True
+
+                    if (
+                        latest_supplier_name is not None
+                        and mapping.supplier_product_name != latest_supplier_name
+                    ):
+                        mapping.supplier_product_name = latest_supplier_name
+                        mapping_changed = True
+
+                    if mapping_changed:
+                        mapping.updated_at = datetime.now()
             else:
                 product = _find_existing_product(
                     products,
@@ -380,7 +406,7 @@ def import_price_list(
             )
 
             db.add(offer)
-            db.flush([offer])
+            db.flush()
             import_row.offer_id = offer.id
             created_offers += 1
 
@@ -556,6 +582,8 @@ def match_import_row(
             unit=import_row.unit,
             available_quantity=import_row.available_quantity,
             delivery_time_days=import_row.delivery_time_days,
+        delivery_time_day_type=import_row.delivery_time_day_type,
+        delivery_start_event=import_row.delivery_start_event,
             received_at=datetime.now(),
             valid_until=import_row.valid_until,
             source_type="Excel",
@@ -572,7 +600,7 @@ def match_import_row(
         import_row.error = None
 
         db.add(offer)
-        db.flush([offer])
+        db.flush()
         import_row.offer_id = offer.id
         db.commit()
         db.refresh(offer)

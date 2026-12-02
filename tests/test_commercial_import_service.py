@@ -1,4 +1,5 @@
 from datetime import datetime
+
 from decimal import Decimal
 import uuid
 
@@ -699,6 +700,16 @@ def test_reimport_uses_supplier_product_mapping(
 
     assert first_offer.price == 500
 
+    original_mapping_created_at = (
+        db.query(SupplierProductMappingDB)
+        .filter_by(
+            supplier_id=supplier.id,
+            normalized_supplier_article_number="abc-002",
+        )
+        .one()
+        .created_at
+    )
+
     second_file = create_excel_file(
         tmp_path,
         [
@@ -707,6 +718,18 @@ def test_reimport_uses_supplier_product_mapping(
     )
 
     second_result = run_import(db, supplier, second_file)
+
+    updated_mapping = (
+        db.query(SupplierProductMappingDB)
+        .filter_by(
+            supplier_id=supplier.id,
+            normalized_supplier_article_number="abc-002",
+        )
+        .one()
+    )
+    assert updated_mapping.supplier_article_number == "abc-002"
+    assert updated_mapping.supplier_product_name == "Изменённое название поставщика"
+    assert updated_mapping.created_at == original_mapping_created_at
 
     second_row = (
         db.query(PriceListImportRowDB)

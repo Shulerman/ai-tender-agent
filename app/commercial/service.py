@@ -4,6 +4,7 @@ from decimal import Decimal, InvalidOperation
 
 from app.ai.technical_models import ProductAnalysis, NOT_SPECIFIED
 from app.commercial.quantity_parser import parse_product_quantity
+from app.commercial.delivery import evaluate_delivery_requirements
 
 from sqlalchemy.orm import Session
 
@@ -480,6 +481,8 @@ def create_supplier_offer(db: Session, offer_data: dict):
         "available_quantity",
         "availability_status",
         "delivery_time_days",
+        "delivery_time_day_type",
+        "delivery_start_event",
         "payment_terms",
         "delivery_cost",
         "received_at",
@@ -1483,6 +1486,21 @@ def create_commercial_proposal_version(
         except (TypeError, ValueError):
             return {"raw": value}
 
+    analysis_result = tender_analysis.result_json or {}
+    if isinstance(analysis_result, str):
+        try:
+            analysis_result = json.loads(analysis_result)
+        except (TypeError, ValueError):
+            analysis_result = {}
+    if not isinstance(analysis_result, dict):
+        analysis_result = {}
+    tender_delivery_requirements = analysis_result.get("delivery_requirements", [])
+    if not isinstance(tender_delivery_requirements, list):
+        tender_delivery_requirements = [{
+            "delivery_time": "не удалось прочитать требования к сроку",
+            "scope": "неизвестно",
+        }]
+
     for position, requirement in enumerate(requirements, start=1):
         match = None
         product = None
@@ -1492,6 +1510,14 @@ def create_commercial_proposal_version(
         offer_verification = None
         evidence_verification = None
         position_issues = []
+        delivery_evaluation = None
+
+        def check_delivery(candidate_offer):
+            return evaluate_delivery_requirements(
+                tender_delivery_requirements,
+                product.name if product is not None else None,
+                candidate_offer,
+            )
 
         selected_match_id = selections.get(requirement.id)
         if selection_mode == "automatic":
@@ -1612,8 +1638,7 @@ def create_commercial_proposal_version(
                     for candidate_offer in offers:
                         if (
                             candidate_offer.verification_status != "Подтверждено"
-                            or candidate_offer.valid_until is None
-                            or candidate_offer.valid_until <= now
+                            or (candidate_offer.valid_until is not None and candidate_offer.valid_until < now)
                             or str(candidate_offer.currency or "").strip().upper() != "RUB"
                         ):
                             continue
@@ -1669,6 +1694,10 @@ def create_commercial_proposal_version(
                         if normalized_available < quantity or normalized_price <= 0:
                             continue
 
+                        candidate_delivery_check = check_delivery(candidate_offer)
+                        if not candidate_delivery_check["is_compliant"]:
+                            continue
+
                         landed_total = normalized_price * quantity + candidate_delivery
                         candidate_unit_price = normalized_price.quantize(
                             Decimal("0.01"), rounding=ROUND_HALF_UP
@@ -1696,6 +1725,16 @@ def create_commercial_proposal_version(
                     ) = min(eligible_offers, key=lambda item: (item[0], item[1]))
                     supplier = db.get(SupplierDB, offer.supplier_id)
                 else:
+                    delivery_candidates = []
+                    for candidate_offer in offers if product is not None and product.unit and quantity is not None and quantity > 0 else []:
+                        check = check_delivery(candidate_offer)
+                        if not check["is_compliant"]:
+                            delivery_candidates.append(check["explanation"])
+                    if delivery_candidates:
+                        position_issues.append({
+                            "code": "DELIVERY_TIME_NOT_CONFIRMED",
+                            "message": "Автоматический выбор исключил предложения из-за срока поставки: " + "; ".join(dict.fromkeys(delivery_candidates)),
+                        })
                     position_issues.append({
                         "code": "NO_ELIGIBLE_OFFER",
                         "message": "Нет подтверждённого действующего предложения в RUB с достаточным остатком и проверяемой стоимостью доставки",
@@ -1724,6 +1763,16 @@ def create_commercial_proposal_version(
                         )
                         .first()
                     )
+
+            if offer is not None:
+                delivery_evaluation = check_delivery(offer)
+                if not delivery_evaluation["is_compliant"]:
+                    position_issues.append({
+                        "code": "DELIVERY_TIME_NOT_CONFIRMED",
+                        "message": delivery_evaluation["explanation"],
+                    })
+            else:
+                delivery_evaluation = check_delivery(None)
 
             unit_price = (
                 automatic_unit_price
@@ -1768,8 +1817,8 @@ def create_commercial_proposal_version(
                 ):
                     price_errors.append("Предложение поставщика не подтверждено")
                 if selection_mode == "automatic":
-                    if offer.valid_until is None or offer.valid_until <= now:
-                        price_errors.append("Срок действия предложения не подтверждён")
+                    if offer.valid_until is not None and offer.valid_until < now:
+                        price_errors.append("Срок действия предложения истёк")
                 elif offer.valid_until is not None and offer.valid_until < now:
                     price_errors.append("Срок действия предложения истёк")
                 if offer_currency != "RUB" or (selection_mode == "manual" and str(match.currency or "").upper() != "RUB"):
@@ -1847,6 +1896,14 @@ def create_commercial_proposal_version(
                 "source_chunk_id": requirement.source_chunk_id,
                 "evidence_quote": requirement.evidence_quote,
                 "match_evidence_references": decode_json_text(match.evidence_references),
+                "delivery": {
+                    "tender_requirements": delivery_evaluation,
+                    "supplier": {
+                        "delivery_time_days": offer.delivery_time_days if offer else None,
+                        "delivery_time_day_type": offer.delivery_time_day_type if offer else "не указано",
+                        "delivery_start_event": offer.delivery_start_event if offer else "не указано",
+                    },
+                },
             }
 
             prepared_items.append({
@@ -1917,6 +1974,16 @@ def create_commercial_proposal_version(
                     "document_id": requirement.document_id,
                     "source_chunk_id": requirement.source_chunk_id,
                     "evidence_quote": requirement.evidence_quote,
+                    "delivery": {
+                        "tender_requirements": evaluate_delivery_requirements(
+                            tender_delivery_requirements, None, None
+                        ),
+                        "supplier": {
+                            "delivery_time_days": None,
+                            "delivery_time_day_type": "не указано",
+                            "delivery_start_event": "не указано",
+                        },
+                    },
                 },
                 "notes": "Товар не выбран",
             })

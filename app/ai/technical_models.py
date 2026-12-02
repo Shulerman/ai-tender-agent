@@ -57,6 +57,13 @@ class TechnicalRequirement(TechnicalBaseModel):
 
 class DeliveryRequirement(TechnicalBaseModel):
     delivery_time: str = NOT_SPECIFIED
+    scope: str = "неизвестно"
+    product_name: str = NOT_SPECIFIED
+    batch: str = NOT_SPECIFIED
+    stage: str = NOT_SPECIFIED
+    delivery_days: int | None = None
+    day_type: str = "не указано"
+    start_event: str = NOT_SPECIFIED
     delivery_address: str = NOT_SPECIFIED
     quotes: list[str] = Field(default_factory=list)
     evidence: list[Evidence] = Field(default_factory=list)

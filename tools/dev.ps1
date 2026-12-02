@@ -22,74 +22,85 @@ function Invoke-PreparedTargetedTests {
         [string[]]$TestPaths
     )
 
-    $previousEnvironment = @{
-        DATABASE_URL = $env:DATABASE_URL
-        POSTGRES_PASSWORD = $env:POSTGRES_PASSWORD
-        PYTHONPATH = $env:PYTHONPATH
-        GEMINI_ENABLED = $env:GEMINI_ENABLED
+    $names = @('DATABASE_URL', 'POSTGRES_PASSWORD', 'PYTHONPATH', 'GEMINI_ENABLED')
+    $environment = [System.Environment]::GetEnvironmentVariables('Process')
+    $previousEnvironment = @{}
+
+    foreach ($name in $names) {
+        $previousEnvironment[$name] = @{
+            Exists = $environment.Contains($name)
+            Value = [System.Environment]::GetEnvironmentVariable($name, 'Process')
+        }
     }
 
     $testDatabase = "ci_targeted_$([guid]::NewGuid().ToString('N')).db"
     $testExitCode = 0
+    $primaryError = $null
+    $cleanupErrors = [System.Collections.Generic.List[string]]::new()
 
     try {
         $env:DATABASE_URL = "sqlite:///./$testDatabase"
-        $env:POSTGRES_PASSWORD = "ci-test-only"
-        $env:PYTHONPATH = "."
-        $env:GEMINI_ENABLED = "false"
+        $env:POSTGRES_PASSWORD = 'ci-test-only'
+        $env:PYTHONPATH = '.'
+        $env:GEMINI_ENABLED = 'false'
 
         Write-Host "`nTest database: $testDatabase" -ForegroundColor DarkGray
 
         Write-Host "`n===== APPLYING DATABASE MIGRATIONS =====" -ForegroundColor Cyan
         python -m alembic upgrade head
-        if ($LASTEXITCODE -ne 0) {
-            throw "Database migrations failed."
-        }
+        if ($LASTEXITCODE -ne 0) { throw "Database migrations failed: $LASTEXITCODE" }
 
         Write-Host "`n===== PREPARING TEST DATABASE =====" -ForegroundColor Cyan
         python tests/ci_setup.py
-        if ($LASTEXITCODE -ne 0) {
-            throw "Database preparation failed."
-        }
+        if ($LASTEXITCODE -ne 0) { throw "Database preparation failed: $LASTEXITCODE" }
 
         Write-Host "`n===== RUNNING SELECTED TESTS =====" -ForegroundColor Cyan
         python -m pytest -q @TestPaths
         $testExitCode = $LASTEXITCODE
     }
+    catch {
+        $primaryError = $_
+    }
     finally {
-        $cleanupErrors = [System.Collections.Generic.List[string]]::new()
-
-        foreach ($name in $previousEnvironment.Keys) {
+        foreach ($name in $names) {
             try {
-                if ($null -eq $previousEnvironment[$name]) {
-                    Remove-Item "Env:$name" -ErrorAction Stop
+                $snapshot = $previousEnvironment[$name]
+                if ($snapshot.Exists) {
+                    [System.Environment]::SetEnvironmentVariable(
+                        $name, $snapshot.Value, 'Process'
+                    )
                 }
                 else {
-                    Set-Item "Env:$name" $previousEnvironment[$name] -ErrorAction Stop
+                    [System.Environment]::SetEnvironmentVariable($name, $null, 'Process')
                 }
             }
             catch {
-                $cleanupErrors.Add("Не удалось восстановить переменную $name`: $($_.Exception.Message)")
+                $cleanupErrors.Add("Не удалось восстановить $name`: $($_.Exception.Message)")
             }
         }
 
         if ($testDatabase -match '^ci_targeted_[0-9a-f]{32}\.db$') {
-            foreach ($suffix in @("", "-wal", "-shm", "-journal")) {
-                $databasePath = Join-Path (Get-Location).Path "$testDatabase$suffix"
+            foreach ($suffix in @('', '-wal', '-shm', '-journal')) {
+                $file = Join-Path $ProjectRoot "$testDatabase$suffix"
                 try {
-                    if (Test-Path -LiteralPath $databasePath -PathType Leaf) {
-                        Remove-Item -LiteralPath $databasePath -Force -ErrorAction Stop
+                    if (Test-Path -LiteralPath $file -PathType Leaf) {
+                        Remove-Item -LiteralPath $file -Force -ErrorAction Stop
                     }
                 }
                 catch {
-                    $cleanupErrors.Add("Не удалось удалить временный файл БД $databasePath`: $($_.Exception.Message)")
+                    $cleanupErrors.Add("Не удалось удалить временный файл $file`: $($_.Exception.Message)")
                 }
             }
         }
+    }
 
-        foreach ($cleanupError in $cleanupErrors) {
-            Write-Warning $cleanupError
-        }
+    if ($primaryError) {
+        foreach ($errorMessage in $cleanupErrors) { Write-Warning $errorMessage }
+        throw $primaryError
+    }
+
+    if ($cleanupErrors.Count -gt 0) {
+        throw ("Ошибки очистки тестового окружения: " + ($cleanupErrors -join '; '))
     }
 
     if ($testExitCode -ne 0) {
@@ -304,7 +315,7 @@ print(json.dumps({"matches": matches}, ensure_ascii=False))
             Invoke-PreparedTargetedTests -TestPaths $Paths
         }
         "smart" {
-                        $trackedChanged = @(
+            $trackedChanged = @(
                 & git.exe diff --name-only HEAD
             )
             if ($LASTEXITCODE -ne 0) {
@@ -431,7 +442,8 @@ print(json.dumps({"matches": matches}, ensure_ascii=False))
                     }
                     "app/ai/gemini.py" {
                         $selectedTests += "tests/test_gemini_client.py"
-                    }                    default {
+                    }
+                    default {
                         $fullRequired = $true
                     }
                 }

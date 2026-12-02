@@ -241,6 +241,8 @@ class PriceListImportRowDB(Base):
     available_quantity = Column(Numeric(14, 3), nullable=True)
     valid_until = Column(DateTime, nullable=True)
     delivery_time_days = Column(Integer, nullable=True)
+    delivery_time_day_type = Column(String, nullable=False, default="не указано")
+    delivery_start_event = Column(String, nullable=False, default="не указано")
 
     product_id = Column(
         Integer,
@@ -303,6 +305,8 @@ class SupplierOfferDB(Base):
     availability_status = Column(String, nullable=True)
 
     delivery_time_days = Column(Integer, nullable=True)
+    delivery_time_day_type = Column(String, nullable=False, default="не указано")
+    delivery_start_event = Column(String, nullable=False, default="не указано")
     payment_terms = Column(Text, nullable=True)
     delivery_cost = Column(Numeric(14, 2), nullable=True)
 

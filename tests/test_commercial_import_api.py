@@ -573,6 +573,7 @@ def test_api_supplier_product_mapping_reused_on_reimport(
         normalized_supplier_article_number=normalized_supplier_article,
     ).one()
     assert mapping.product_id == product.id
+    original_mapping_created_at = mapping.created_at
 
     first_offer = db.query(SupplierOfferDB).filter_by(
         supplier_id=supplier.id,
@@ -588,6 +589,9 @@ def test_api_supplier_product_mapping_reused_on_reimport(
     )
     assert second_response.status_code == 200, second_response.text
     second_import_id = second_response.json()["result"]["import_id"]
+    db.refresh(mapping)
+    assert mapping.supplier_product_name == f"Обновлённое наименование {token}"
+    assert mapping.created_at == original_mapping_created_at
     assert second_import_id != first_import_id
 
     second_row = db.query(PriceListImportRowDB).filter_by(
@@ -1769,3 +1773,41 @@ def test_supplier_product_mapping_reassignment_checks_supplier_and_product(
 
     assert wrong_supplier.status_code == 404
     assert missing_product.status_code == 404
+
+def test_api_creates_manual_supplier_offer(client, db):
+    _, supplier, product = create_api_offer(db)
+
+    response = client.post(
+        "/commercial/offers",
+        json={
+            "supplier_id": supplier.id,
+            "product_id": product.id,
+            "price": 275.50,
+            "received_at": "2026-12-02T10:00:00",
+        },
+    )
+
+    assert response.status_code == 201, response.text
+    result = response.json()
+    assert result["supplier_id"] == supplier.id
+    assert result["product_id"] == product.id
+    assert float(result["price"]) == 275.50
+    assert result["source_type"] == "manual"
+    assert result["verification_status"] == "Не проверено"
+
+
+def test_api_rejects_manual_offer_verification_status(client, db):
+    _, supplier, product = create_api_offer(db)
+
+    response = client.post(
+        "/commercial/offers",
+        json={
+            "supplier_id": supplier.id,
+            "product_id": product.id,
+            "price": 275.50,
+            "received_at": "2026-12-02T10:00:00",
+            "verification_status": "Подтверждено",
+        },
+    )
+
+    assert response.status_code == 422

@@ -223,3 +223,121 @@ def test_creates_new_immutable_version(db):
     assert db.query(CommercialProposalDB).filter_by(
         commercial_analysis_id=analysis.id
     ).count() == 2
+def test_automatic_version_includes_offer_without_expiry(db):
+    analysis, tender_analysis, requirement, product, offer, _ = scenario(db)
+    offer.valid_until = None
+    db.commit()
+
+    proposal = create_commercial_proposal_version(
+        db,
+        analysis.id,
+        tender_analysis.id,
+        selection_mode="automatic",
+    )
+
+    item = (
+        db.query(CommercialProposalItemDB)
+        .filter_by(proposal_id=proposal.id)
+        .one()
+    )
+    assert proposal.status == "Готово"
+    assert proposal.total_amount == 250
+    assert item.tender_requirement_id == requirement.id
+    assert item.product_id == product.id
+    assert item.offer_id == offer.id
+    assert item.offer_valid_until_snapshot is None
+
+def test_manual_proposal_rejects_offer_with_excessive_delivery_time(db):
+    analysis, tender_analysis, requirement, _, offer, match = scenario(db)
+    tender_analysis.result_json = {
+        "delivery_requirements": [{
+            "delivery_time": "10 рабочих дней после заключения контракта",
+            "scope": "общая",
+        }]
+    }
+    offer.delivery_time_days = 11
+    offer.delivery_time_day_type = "рабочие"
+    offer.delivery_start_event = "после заключения или подписания контракта"
+    db.commit()
+
+    proposal = create_commercial_proposal_version(
+        db,
+        analysis.id,
+        tender_analysis.id,
+        {requirement.id: match.id},
+    )
+
+    item = (
+        db.query(CommercialProposalItemDB)
+        .filter_by(proposal_id=proposal.id)
+        .one()
+    )
+    assert proposal.status == "Неполное"
+    assert item.offer_id == offer.id
+    assert any(
+        issue["code"] == "DELIVERY_TIME_NOT_CONFIRMED"
+        for issue in proposal.issues
+    )
+    assert item.source_references["delivery"]["supplier"]["delivery_time_days"] == 11
+
+
+def test_automatic_proposal_skips_offer_with_excessive_delivery_time(db):
+    analysis, tender_analysis, requirement, product, slow_offer, _ = scenario(db)
+    tender_analysis.result_json = {
+        "delivery_requirements": [{
+            "delivery_time": "10 рабочих дней после заключения контракта",
+            "scope": "общая",
+        }]
+    }
+
+    slow_offer.delivery_time_days = 11
+    slow_offer.delivery_time_day_type = "рабочие"
+    slow_offer.delivery_start_event = "после заключения или подписания контракта"
+
+    supplier = db.get(SupplierDB, slow_offer.supplier_id)
+    suitable_offer = SupplierOfferDB(
+        supplier_id=supplier.id,
+        product_id=product.id,
+        price=120,
+        currency="RUB",
+        unit="шт.",
+        available_quantity=10,
+        availability_status="В наличии",
+        delivery_time_days=8,
+        delivery_time_day_type="рабочие",
+        delivery_start_event="после заключения или подписания контракта",
+        delivery_cost=50,
+        received_at=datetime.now(),
+        valid_until=datetime.now() + timedelta(days=7),
+        source_type="manual",
+        verification_status="Подтверждено",
+    )
+    db.add(suitable_offer)
+    db.flush()
+    db.add(SupplierOfferVerificationDB(
+        offer_id=suitable_offer.id,
+        verification_status="Подтверждено",
+        verified_at=datetime.now(),
+        verified_by="tester",
+    ))
+    db.commit()
+
+    proposal = create_commercial_proposal_version(
+        db,
+        analysis.id,
+        tender_analysis.id,
+        selection_mode="automatic",
+    )
+
+    item = (
+        db.query(CommercialProposalItemDB)
+        .filter_by(proposal_id=proposal.id)
+        .one()
+    )
+    assert proposal.status == "Готово"
+    assert item.offer_id == suitable_offer.id
+    assert item.offer_id != slow_offer.id
+    assert not any(
+        issue["code"] == "DELIVERY_TIME_NOT_CONFIRMED"
+        for issue in proposal.issues
+    )

@@ -71,6 +71,7 @@ from app.commercial.service import (
     run_commercial_matcher,
     compare_supplier_offers,
     create_commercial_proposal_version,
+    create_supplier_offer,
 )
 
 
@@ -2435,6 +2436,61 @@ def list_commercial_offers(
         }
         for offer in offers
     ]
+
+
+
+@app.post("/commercial/offers", status_code=201)
+def create_manual_commercial_offer(payload: dict, db=Depends(get_db)):
+    """Создать предложение поставщика вручную."""
+    from datetime import datetime
+    from fastapi import HTTPException
+
+    allowed = {
+        "supplier_id", "product_id", "price", "currency", "unit",
+        "available_quantity", "availability_status", "delivery_time_days",
+        "delivery_time_day_type", "delivery_start_event", "payment_terms",
+        "delivery_cost", "received_at", "valid_until", "source_reference",
+        "notes", "source_type",
+    }
+    required = {"supplier_id", "product_id", "price", "received_at"}
+    unknown = set(payload) - allowed
+    missing = required - set(payload)
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"Неизвестные поля: {sorted(unknown)}")
+    if missing:
+        raise HTTPException(status_code=422, detail=f"Не заполнены обязательные поля: {sorted(missing)}")
+    if payload.get("source_type", "manual") != "manual":
+        raise HTTPException(status_code=422, detail="Для ручного создания source_type должен быть manual")
+
+    data = dict(payload)
+    data["source_type"] = "manual"
+    for field in ("received_at", "valid_until"):
+        value = data.get(field)
+        if value is not None:
+            if not isinstance(value, str):
+                raise HTTPException(status_code=422, detail=f"{field} должен быть ISO-датой")
+            try:
+                data[field] = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                raise HTTPException(status_code=422, detail=f"Некорректная дата в поле {field}")
+
+    try:
+        offer = create_supplier_offer(db, data)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    return {
+        "id": offer.id,
+        "supplier_id": offer.supplier_id,
+        "product_id": offer.product_id,
+        "price": offer.price,
+        "currency": offer.currency,
+        "unit": offer.unit,
+        "received_at": offer.received_at,
+        "valid_until": offer.valid_until,
+        "source_type": offer.source_type,
+        "verification_status": offer.verification_status,
+    }
 
 
 @app.post("/commercial/offers/{offer_id}/verification")
