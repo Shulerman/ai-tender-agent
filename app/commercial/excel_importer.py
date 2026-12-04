@@ -373,6 +373,45 @@ def _parse_date(value):
     )
 
 
+
+def _normalize_delivery_day_type(value):
+    raw = str(value or "").strip().casefold()
+    if raw in {
+        "", "не указано", "не указан", "не указана",
+        "не задано", "нет данных", "н/д", "-", "—",
+    }:
+        return "не указано"
+
+    aliases = {
+        "рабочие": "рабочие",
+        "рабочих": "рабочие",
+        "рабочие дни": "рабочие",
+        "рабочий день": "рабочие",
+        "рабочих дней": "рабочие",
+        "календарные": "календарные",
+        "календарных": "календарные",
+        "календарные дни": "календарные",
+        "календарный день": "календарные",
+        "календарных дней": "календарные",
+    }
+    normalized = aliases.get(raw)
+    if normalized is None:
+        raise ValueError(
+            f"Неизвестный тип дней срока поставки: {str(value).strip()}"
+        )
+    return normalized
+
+
+def _normalize_delivery_start_event_value(value) -> str:
+    raw = str(value or "").strip()
+    if raw.casefold() in ("", "не указано"):
+        return "не указано"
+    normalized = normalize_delivery_start_event(raw)
+    if normalized is None:
+        raise ValueError(f"Неизвестное начало отсчёта срока поставки: {value}")
+    return normalized
+
+
 def parse_price_list(
     file_path,
     column_mapping,
@@ -584,17 +623,11 @@ def parse_price_list(
                         "Код валюты должен состоять из трёх символов"
                     )
 
-                day_type_raw = str(delivery_day_type_value or "").strip().casefold()
-                day_type_aliases = {
-                    "рабочие": "рабочие", "рабочих": "рабочие",
-                    "рабочие дни": "рабочие", "рабочий день": "рабочие",
-                    "календарные": "календарные", "календарных": "календарные",
-                    "календарные дни": "календарные", "календарный день": "календарные",
-                }
-                delivery_day_type = day_type_aliases.get(day_type_raw, "не указано")
-                delivery_start_event = (
-                    normalize_delivery_start_event(delivery_start_event_value)
-                    or "не указано"
+                delivery_day_type = _normalize_delivery_day_type(
+                    delivery_day_type_value
+                )
+                delivery_start_event = _normalize_delivery_start_event_value(
+                    delivery_start_event_value
                 )
 
                 imported_rows.append({

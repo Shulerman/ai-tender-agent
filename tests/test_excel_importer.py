@@ -138,6 +138,7 @@ def test_parse_delivery_terms_from_excel(tmp_path):
     sheet.append(["Наименование", "Цена", "Срок поставки", "Тип дней", "Начало отсчёта"])
     sheet.append(["Товар А", 100, 5, "Рабочие дни", "После получения заявки"])
     sheet.append(["Товар Б", 200, 7, "календарных", "неоднозначное условие"])
+    sheet.append(["Товар В", 300, 7, "календарных", None])
     workbook.save(file_path)
     workbook.close()
 
@@ -149,8 +150,10 @@ def test_parse_delivery_terms_from_excel(tmp_path):
     assert result["imported_count"] == 2
     assert result["items"][0]["delivery_time_day_type"] == "рабочие"
     assert result["items"][0]["delivery_start_event"] == "после получения заявки"
-    assert result["items"][1]["delivery_time_day_type"] == "календарные"
+    assert result["items"][1]["name"] == "Товар В"
     assert result["items"][1]["delivery_start_event"] == "не указано"
+    assert result["error_count"] == 1
+    assert "Неизвестное начало отсчёта" in result["errors"][0]["error"]
 
 
 def test_parse_decimal_with_comma(price_list_file):
@@ -427,3 +430,20 @@ def test_legacy_article_column_is_used_for_both_article_fields(tmp_path):
     item = result["items"][0]
     assert item["article_number"] == "A-100"
     assert item["source_article_number"] == "A-100"
+
+
+def test_delivery_day_type_aliases_and_empty_value_are_normalized():
+    from app.commercial.excel_importer import _normalize_delivery_day_type
+
+    assert _normalize_delivery_day_type("рабочих дней") == "рабочие"
+    assert _normalize_delivery_day_type("календарных дней") == "календарные"
+    assert _normalize_delivery_day_type(" ") == "не указано"
+
+
+def test_unknown_delivery_day_type_is_rejected():
+    import pytest
+    from app.commercial.excel_importer import _normalize_delivery_day_type
+
+    with pytest.raises(ValueError, match="Неизвестный тип дней"):
+        _normalize_delivery_day_type("условные дни")
+
