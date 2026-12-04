@@ -608,6 +608,7 @@ def get_commercial_product_duplicates(
     )
 
     records = []
+    technical_data_by_product_id = {}
     articles = {}
     names = {}
 
@@ -620,6 +621,10 @@ def get_commercial_product_duplicates(
             "manufacturer": manufacturer.name if manufacturer else None,
             "unit": product.unit,
             "category": product.category,
+        }
+        technical_data_by_product_id[product.id] = {
+            "technical_attributes": product.technical_attributes,
+            "technical_characteristics": product.technical_characteristics,
         }
         records.append((product, record))
 
@@ -723,6 +728,32 @@ def get_commercial_product_duplicates(
                 [],
             ).append(record)
 
+    reviewed_pairs = {
+        (review.product_id_1, review.product_id_2)
+        for review in db.query(ProductDuplicateReviewDB.product_id_1,
+                               ProductDuplicateReviewDB.product_id_2).all()
+    }
+
+    def normalize_attribute_value(value):
+        if isinstance(value, dict):
+            normalized = tuple(sorted(
+                (str(key), normalize_attribute_value(item))
+                for key, item in value.items()
+            ))
+            return normalized or None
+        if isinstance(value, (list, tuple)):
+            normalized = tuple(normalize_attribute_value(item) for item in value)
+            return normalized or None
+        if isinstance(value, str):
+            normalized = _normalize(value)
+            return normalized or None
+        if value is None:
+            return None
+        if isinstance(value, (int, float, bool)):
+            return value
+        normalized = _normalize(str(value))
+        return normalized or None
+
     for manufacturer_id, manufacturer_products in products_by_manufacturer.items():
         for index, first in enumerate(manufacturer_products):
             first_name = _normalize(first["name"])
@@ -743,6 +774,10 @@ def get_commercial_product_duplicates(
                 if similarity < 0.85:
                     continue
 
+                pair = tuple(sorted((first["id"], second["id"])))
+                if pair in reviewed_pairs:
+                    continue
+
                 matching_attributes = []
                 for field in ("category", "unit"):
                     first_value = _normalize(first[field])
@@ -753,6 +788,24 @@ def get_commercial_product_duplicates(
                         and first_value == second_value
                     ):
                         matching_attributes.append(field)
+
+                first_attributes = technical_data_by_product_id[first["id"]]["technical_attributes"] or {}
+                second_attributes = technical_data_by_product_id[second["id"]]["technical_attributes"] or {}
+                if isinstance(first_attributes, dict) and isinstance(second_attributes, dict):
+                    for key in sorted(first_attributes.keys() & second_attributes.keys()):
+                        first_value = normalize_attribute_value(first_attributes[key])
+                        second_value = normalize_attribute_value(second_attributes[key])
+                        if first_value is not None and first_value == second_value:
+                            matching_attributes.append(f"technical_attributes.{key}")
+
+                first_characteristics = _normalize(technical_data_by_product_id[first["id"]]["technical_characteristics"])
+                second_characteristics = _normalize(technical_data_by_product_id[second["id"]]["technical_characteristics"])
+                if (
+                    first_characteristics
+                    and second_characteristics
+                    and first_characteristics == second_characteristics
+                ):
+                    matching_attributes.append("technical_characteristics")
 
                 if not matching_attributes:
                     continue

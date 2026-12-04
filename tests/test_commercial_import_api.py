@@ -1975,3 +1975,74 @@ def test_supplier_product_mappings_list_api_missing_supplier(client):
 
     assert response.status_code == 404
     assert response.json()["detail"] == "Поставщик не найден"
+
+
+def test_product_duplicates_api_uses_technical_attributes_and_skips_reviewed_pairs(client, db):
+    from app.commercial.models import ProductDuplicateReviewDB
+
+    token = uuid.uuid4().hex
+    manufacturer = ManufacturerDB(name=f"Производитель технических дублей {token}")
+    db.add(manufacturer)
+    db.flush()
+
+    first = ProductDB(
+        name=f"Кабель силовой медный 3х2.5 {token}",
+        manufacturer_id=manufacturer.id,
+        unit="м",
+        category="Кабель",
+        technical_attributes={
+            "material": "Медь",
+            "voltage": {"value": 0.6, "unit": "кВ"},
+        },
+        technical_characteristics="Жила медная; изоляция ПВХ",
+    )
+    second = ProductDB(
+        name=f"Кабель силовой медный 3х2,5 {token}",
+        manufacturer_id=manufacturer.id,
+        unit="шт",
+        category="Провод",
+        technical_attributes={
+            "material": "медь",
+            "voltage": {"unit": "кв", "value": 0.6},
+        },
+        technical_characteristics="жила медная; изоляция пвх",
+    )
+    db.add_all([first, second])
+    db.commit()
+    db.refresh(first)
+    db.refresh(second)
+
+    response = client.get("/commercial/products/duplicates")
+    assert response.status_code == 200
+    matches = [
+        group for group in response.json()["groups"]
+        if group["type"] == "potential_name_match"
+        and token in group["match_value"]
+    ]
+    assert len(matches) == 1
+    assert all(
+        "technical_attributes" not in product
+        and "technical_characteristics" not in product
+        for product in matches[0]["products"]
+    )
+    assert matches[0]["matching_attributes"] == [
+        "technical_attributes.material",
+        "technical_attributes.voltage",
+        "technical_characteristics",
+    ]
+
+    db.add(ProductDuplicateReviewDB(
+        product_id_1=min(first.id, second.id),
+        product_id_2=max(first.id, second.id),
+        status="Ожидает решения",
+    ))
+    db.commit()
+
+    response = client.get("/commercial/products/duplicates")
+    assert response.status_code == 200
+    matches_after_review = [
+        group for group in response.json()["groups"]
+        if group["type"] == "potential_name_match"
+        and token in group["match_value"]
+    ]
+    assert matches_after_review == []
