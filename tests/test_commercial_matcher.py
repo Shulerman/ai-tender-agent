@@ -401,3 +401,23 @@ def test_synonym_collision_remains_ambiguous():
     assert result["is_candidate"] is False
     assert result["confirmed_characteristics"] == []
     assert "неоднозначные" in result["missing_characteristics"][0]["reason"]
+
+
+def test_custom_units_ignore_repeated_internal_whitespace():
+    from app.commercial.matcher import ALGORITHM_VERSION
+
+    result = compare_product_to_requirement(
+        [{"name": "packaging", "value": 10, "unit": "custom  pack"}],
+        {"packaging": {"value": 10, "unit": "custom pack"}},
+    )
+    assert ALGORITHM_VERSION == "1.2"
+    assert result["match_status"] == "Полное соответствие"
+
+
+def test_different_custom_units_are_not_equivalent():
+    result = compare_product_to_requirement(
+        [{"name": "packaging", "value": 10, "unit": "custom pack"}],
+        {"packaging": {"value": 10, "unit": "custom box"}},
+    )
+    assert result["is_candidate"] is False
+    assert result["match_status"] == "Недостаточно данных"

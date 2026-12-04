@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 from app.commercial.unit_normalizer import get_unit_definition
 
 
-ALGORITHM_VERSION = "1.1"
+ALGORITHM_VERSION = "1.2"
 
 
 _NAME_ALIASES = {
@@ -53,7 +53,7 @@ def _normalize_unit(value):
     if not isinstance(value, str):
         return None
 
-    normalized = value.strip().casefold()
+    normalized = " ".join(value.casefold().strip().split())
     return normalized or None
 
 

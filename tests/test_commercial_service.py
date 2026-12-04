@@ -2024,7 +2024,7 @@ def test_run_commercial_matcher_converts_standard_units_in_service(
     confirmed = json.loads(match.confirmed_characteristics)
 
     assert run.status == "Завершён"
-    assert run.algorithm_version == "1.1"
+    assert run.algorithm_version == "1.2"
     assert match.match_status == "Полное соответствие"
     assert len(confirmed) == 2
 
