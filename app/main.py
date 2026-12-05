@@ -3172,8 +3172,9 @@ def create_commercial_proposal_endpoint(
         raise HTTPException(status_code=status_code, detail=message)
 
     _payload = _commercial_proposal_payload(db, proposal)
-    if isinstance(_payload, dict):
-        _summary = build_proposal_benefit_summary(db=db, proposal_id=proposal_id, budget_limit=budget_limit)
+    _pid = _payload.get("id") if isinstance(_payload, dict) else getattr(proposal, "id", None)
+    if isinstance(_payload, dict) and _pid is not None:
+        _summary = build_proposal_benefit_summary(db=db, proposal_id=_pid, budget_limit=None)
         _payload["benefit_summary"] = _summary["benefit_summary"]
         _payload["budget_check"] = _summary["budget_check"]
     return _payload
