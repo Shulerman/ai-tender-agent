@@ -140,3 +140,8 @@
 ## Update (2026-12-05) - lot submission readiness aggregator
 - Added `assess_lot_submission_readiness` in `app/commercial/service.py` combining deadline window, best quote calculation, and supplier offer expiration.
 - Added unit tests in `tests/test_lot_submission_readiness.py`.
+
+
+## Update (2026-12-05) - usable supplier offers filter
+- Added `filter_usable_supplier_offers` in `app/commercial/service.py` to filter expired offers, validate prices, attach expiration status, and sort usable offers by price.
+- Added unit tests in `tests/test_usable_offers.py`.

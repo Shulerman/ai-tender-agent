@@ -2493,3 +2493,57 @@ def assess_lot_submission_readiness(
         "expired_offers_count": expired_offers,
         "expiring_soon_offers_count": expiring_soon_offers,
     }
+
+
+def filter_usable_supplier_offers(
+    offers: list[dict],
+    reference_date=None,
+    warn_within_days: int = 7,
+    exclude_expired: bool = True,
+) -> dict:
+    """Фильтрует годные предложения поставщиков, помечает сроки и сортирует по цене."""
+    usable = []
+    excluded = []
+
+    for offer in (offers or []):
+        raw_price = offer.get("price")
+        if raw_price is None:
+            excluded.append({**offer, "exclusion_reason": "missing_price"})
+            continue
+
+        try:
+            price = Decimal(str(raw_price).replace(",", ".").strip())
+        except Exception:
+            excluded.append({**offer, "exclusion_reason": "invalid_price"})
+            continue
+
+        if not price.is_finite() or price < Decimal("0"):
+            excluded.append({**offer, "exclusion_reason": "negative_price"})
+            continue
+
+        exp_info = classify_offer_expiration(
+            valid_until=offer.get("valid_until"),
+            reference_date=reference_date,
+            warn_within_days=warn_within_days,
+        )
+        if exclude_expired and exp_info["status"] == "expired":
+            excluded.append({
+                **offer,
+                "price": price,
+                "expiration": exp_info,
+                "exclusion_reason": "expired_offer",
+            })
+            continue
+
+        usable.append({
+            **offer,
+            "price": price,
+            "expiration": exp_info,
+        })
+
+    usable.sort(key=lambda o: o["price"])
+    return {
+        "usable_offers": usable,
+        "excluded_offers": excluded,
+        "best_offer": usable[0] if usable else None,
+    }
