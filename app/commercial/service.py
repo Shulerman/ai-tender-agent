@@ -1,5 +1,5 @@
 ﻿import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
 from app.ai.technical_models import ProductAnalysis, NOT_SPECIFIED
@@ -1667,6 +1667,11 @@ def create_commercial_proposal_version(
             analysis_result = {}
     if not isinstance(analysis_result, dict):
         analysis_result = {}
+    expiring_offers_summary = {
+        "has_expiring_soon": False,
+        "total_expiring_soon": 0,
+        "items": [],
+    }
     tender_delivery_requirements = analysis_result.get("delivery_requirements", [])
     if not isinstance(tender_delivery_requirements, list):
         tender_delivery_requirements = [{
