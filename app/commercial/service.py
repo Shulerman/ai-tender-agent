@@ -1,6 +1,6 @@
-﻿import json
+import json
 from datetime import datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 
 from app.ai.technical_models import ProductAnalysis, NOT_SPECIFIED
 from app.commercial.quantity_parser import parse_product_quantity
@@ -2217,3 +2217,170 @@ def create_commercial_proposal_version(
     except Exception:
         db.rollback()
         raise
+
+
+def calculate_best_commercial_quote(
+    items: list[dict],
+    margin_percent: Decimal | float | int | str = Decimal("15"),
+) -> dict:
+    """Подбирает минимальную валидную цену поставщика по каждой позиции и считает КП."""
+    margin_rate = Decimal(str(margin_percent)) / Decimal("100")
+    selected_lines = []
+    cost_total = Decimal("0.00")
+
+    for item in items:
+        qty = Decimal(str(item.get("quantity", "0")))
+        offers = item.get("offers") or []
+        valid_offers = [
+            o for o in offers
+            if o.get("price") is not None and Decimal(str(o["price"])) >= Decimal("0")
+        ]
+        if not valid_offers or qty <= Decimal("0"):
+            selected_lines.append({
+                "line_id": item.get("line_id"),
+                "name": item.get("name", ""),
+                "quantity": qty,
+                "supplier": None,
+                "unit_cost": None,
+                "line_cost": Decimal("0.00"),
+                "missing_offer": True,
+            })
+            continue
+
+        best = min(valid_offers, key=lambda o: Decimal(str(o["price"])))
+        unit_cost = Decimal(str(best["price"]))
+        line_cost = (unit_cost * qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        cost_total += line_cost
+        selected_lines.append({
+            "line_id": item.get("line_id"),
+            "name": item.get("name", ""),
+            "quantity": qty,
+            "supplier": best.get("supplier"),
+            "unit_cost": unit_cost,
+            "line_cost": line_cost,
+            "missing_offer": False,
+        })
+
+    cost_total = cost_total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    quote_total = (cost_total * (Decimal("1") + margin_rate)).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    profit_total = (quote_total - cost_total).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    return {
+        "lines": selected_lines,
+        "cost_total": cost_total,
+        "quote_total": quote_total,
+        "profit_total": profit_total,
+        "has_missing_offers": any(x["missing_offer"] for x in selected_lines),
+    }
+
+
+def validate_price_list_rows(rows: list[dict]) -> dict:
+    """Проверяет строки прайса на ошибки значений и дубли артикулов."""
+    seen_skus: set[str] = set()
+    valid_rows: list[dict] = []
+    errors: list[dict] = []
+
+    for idx_row, row in enumerate(rows, start=1):
+        row_num = row.get("row_number", idx_row)
+        sku = str(row.get("sku") or "").strip()
+        name = str(row.get("name") or "").strip()
+        raw_price = row.get("price")
+        raw_qty = row.get("quantity", 1)
+        row_errors: list[str] = []
+
+        if not sku and not name:
+            row_errors.append("missing_sku_and_name")
+
+        sku_key = sku.lower()
+        if sku_key:
+            if sku_key in seen_skus:
+                row_errors.append("duplicate_sku")
+            else:
+                seen_skus.add(sku_key)
+
+        price_val: Decimal | None = None
+        try:
+            price_val = Decimal(str(raw_price).replace(",", ".").strip())
+            if not price_val.is_finite() or price_val <= Decimal("0"):
+                row_errors.append("invalid_price")
+        except Exception:
+            row_errors.append("invalid_price")
+
+        qty_val: Decimal | None = None
+        try:
+            qty_val = Decimal(str(raw_qty).replace(",", ".").strip())
+            if not qty_val.is_finite() or qty_val <= Decimal("0"):
+                row_errors.append("invalid_quantity")
+        except Exception:
+            row_errors.append("invalid_quantity")
+
+        if row_errors:
+            errors.append({
+                "row_number": row_num,
+                "sku": sku or None,
+                "name": name or None,
+                "errors": row_errors,
+            })
+        else:
+            valid_rows.append({
+                "row_number": row_num,
+                "sku": sku,
+                "name": name,
+                "price": price_val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+                "quantity": qty_val,
+            })
+
+    return {
+        "total_rows": len(rows),
+        "valid_count": len(valid_rows),
+        "error_count": len(errors),
+        "valid_rows": valid_rows,
+        "errors": errors,
+    }
+
+
+def classify_offer_expiration(
+    valid_until,
+    reference_date=None,
+    warn_within_days: int = 7,
+) -> dict:
+    """Оценивает статус срока действия КП по дате окончания и порогу предупреждения."""
+    from datetime import date, datetime
+
+    def _to_date(val):
+        if val is None:
+            return None
+        if isinstance(val, datetime):
+            return val.date()
+        if isinstance(val, date):
+            return val
+        return date.fromisoformat(str(val)[:10])
+
+    ref = _to_date(reference_date) or date.today()
+    exp = _to_date(valid_until)
+    if exp is None:
+        return {
+            "status": "no_expiration",
+            "days_remaining": None,
+            "is_usable": True,
+        }
+
+    days_remaining = (exp - ref).days
+    if days_remaining < 0:
+        status = "expired"
+        is_usable = False
+    elif days_remaining <= warn_within_days:
+        status = "expiring_soon"
+        is_usable = True
+    else:
+        status = "valid"
+        is_usable = True
+
+    return {
+        "status": status,
+        "days_remaining": days_remaining,
+        "is_usable": is_usable,
+    }
