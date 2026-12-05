@@ -2547,3 +2547,62 @@ def filter_usable_supplier_offers(
         "excluded_offers": excluded,
         "best_offer": usable[0] if usable else None,
     }
+
+
+def calculate_quote_savings(items: list[dict]) -> dict:
+    """Считает экономию между лучшей (минимальной) и худшей валидной ценой по позициям."""
+    best_total = Decimal("0.00")
+    worst_total = Decimal("0.00")
+    lines_summary = []
+
+    for item in (items or []):
+        qty = Decimal(str(item.get("quantity", "0")))
+        prices = []
+        for offer in (item.get("offers") or []):
+            if offer.get("price") is None:
+                continue
+            try:
+                p = Decimal(str(offer["price"]).replace(",", ".").strip())
+                if p.is_finite() and p >= Decimal("0"):
+                    prices.append(p)
+            except Exception:
+                continue
+
+        if not prices or qty <= Decimal("0"):
+            lines_summary.append({
+                "line_id": item.get("line_id"),
+                "name": item.get("name", ""),
+                "best_cost": Decimal("0.00"),
+                "worst_cost": Decimal("0.00"),
+                "savings": Decimal("0.00"),
+            })
+            continue
+
+        best_cost = (min(prices) * qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        worst_cost = (max(prices) * qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        line_savings = (worst_cost - best_cost).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+        best_total += best_cost
+        worst_total += worst_cost
+        lines_summary.append({
+            "line_id": item.get("line_id"),
+            "name": item.get("name", ""),
+            "best_cost": best_cost,
+            "worst_cost": worst_cost,
+            "savings": line_savings,
+        })
+
+    best_total = best_total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    worst_total = worst_total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    total_savings = (worst_total - best_total).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    savings_percent = (
+        (total_savings / worst_total) * Decimal("100")
+    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if worst_total > Decimal("0") else Decimal("0.00")
+
+    return {
+        "lines": lines_summary,
+        "best_total": best_total,
+        "worst_total": worst_total,
+        "total_savings": total_savings,
+        "savings_percent": savings_percent,
+    }

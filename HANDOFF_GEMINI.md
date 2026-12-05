@@ -145,3 +145,8 @@
 ## Update (2026-12-05) - usable supplier offers filter
 - Added `filter_usable_supplier_offers` in `app/commercial/service.py` to filter expired offers, validate prices, attach expiration status, and sort usable offers by price.
 - Added unit tests in `tests/test_usable_offers.py`.
+
+
+## Update (2026-12-05) - lot quote savings calculation
+- Added `calculate_quote_savings` in `app/commercial/service.py` to compute per-line and total savings (amount and percent) between best and worst valid supplier prices.
+- Added unit tests in `tests/test_quote_savings.py`.
