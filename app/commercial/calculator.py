@@ -1,4 +1,4 @@
-﻿from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
+from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 
 
 def _to_decimal(value, field_name):

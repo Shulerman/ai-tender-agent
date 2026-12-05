@@ -1,4 +1,4 @@
-﻿from datetime import datetime
+from datetime import datetime
 import os
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test_ai_tender.db")
 os.environ.setdefault("POSTGRES_PASSWORD", "test_password")

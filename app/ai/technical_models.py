@@ -1,4 +1,4 @@
-﻿from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 NOT_SPECIFIED = "Не указано"
 EVIDENCE_NOT_CHECKED = "Не проверено"

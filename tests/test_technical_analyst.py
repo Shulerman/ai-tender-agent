@@ -1,4 +1,4 @@
-﻿import pytest
+import pytest
 
 from app.ai.technical_analyst import validate_analysis_evidence
 from app.ai.technical_models import (
