@@ -1827,7 +1827,6 @@ def get_tender_summary(
 ):
     """Возвращает агрегированную сводку по тендеру для Telegram и n8n."""
     from decimal import Decimal, ROUND_HALF_UP
-    from app.database import TenderAnalysisDB
 
     def _q2(val):
         if val is None:
