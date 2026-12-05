@@ -1,4 +1,5 @@
 from datetime import timezone, datetime
+from app.commercial.service import build_proposal_benefit_summary
 def utcnow_naive(): return datetime.now(timezone.utc).replace(tzinfo=None)
 from difflib import SequenceMatcher
 import hashlib
@@ -3170,7 +3171,12 @@ def create_commercial_proposal_endpoint(
         )
         raise HTTPException(status_code=status_code, detail=message)
 
-    return _commercial_proposal_payload(db, proposal)
+    _payload = _commercial_proposal_payload(db, proposal)
+    if isinstance(_payload, dict):
+        _summary = build_proposal_benefit_summary(db=db, proposal_id=proposal_id, budget_limit=budget_limit)
+        _payload["benefit_summary"] = _summary["benefit_summary"]
+        _payload["budget_check"] = _summary["budget_check"]
+    return _payload
 
 @app.get("/commercial/analyses/{analysis_id}/proposals")
 def list_commercial_proposals(
@@ -3198,6 +3204,22 @@ def list_commercial_proposals(
 @app.get("/commercial/proposals/{proposal_id}")
 def get_commercial_proposal(
     proposal_id: int,
+    budget_limit: float | None = None,
+    db: Session = Depends(get_db),
+):
+    proposal = db.get(CommercialProposalDB, proposal_id)
+    if proposal is None:
+        raise HTTPException(status_code=404, detail="Commercial proposal not found")
+    _payload = _commercial_proposal_payload(db, proposal)
+    if isinstance(_payload, dict):
+        _summary = build_proposal_benefit_summary(db=db, proposal_id=proposal_id, budget_limit=budget_limit)
+        _payload["benefit_summary"] = _summary["benefit_summary"]
+        _payload["budget_check"] = _summary["budget_check"]
+    return _payload
+
+def get_commercial_proposal(
+    proposal_id: int,
+    budget_limit: float | None = None,
     db: Session = Depends(get_db),
 ):
     """Возвращает одну версию КП с сохранёнными снимками позиций."""
