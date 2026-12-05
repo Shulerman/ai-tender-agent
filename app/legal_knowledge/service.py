@@ -8,6 +8,20 @@ from app.database import (
 )
 
 
+def _article_sort_key(article_number: str):
+    parts = []
+    for token in str(article_number or "").split("."):
+        token = token.strip()
+        if not token:
+            continue
+        match = re.match(r"^(\d+)(.*)$", token)
+        if match:
+            parts.append((0, int(match.group(1)), match.group(2).lower()))
+        else:
+            parts.append((1, 0, token.lower()))
+    return tuple(parts)
+
+
 def save_legal_document(
     db: Session,
     legal_act,
@@ -17,8 +31,8 @@ def save_legal_document(
     """
     Сохраняет нормативный акт, его редакцию и статьи.
 
-    Повторный импорт обновляет существующие записи,
-    а не создаёт дубликаты.
+    Повторный импорт обновляет существующие записи, удаляет статьи,
+    отсутствующие в новой редакции, и не создаёт дубликаты.
     """
 
     try:
@@ -76,8 +90,12 @@ def save_legal_document(
 
         inserted = 0
         updated = 0
+        imported_numbers = set()
 
         for provision_data in provisions:
+            art_num = str(provision_data["article_number"])
+            imported_numbers.add(art_num)
+
             provision = db.query(LegalProvisionDB).filter(
                 LegalProvisionDB.version_id
                 == provision_data["version_id"],
@@ -100,6 +118,17 @@ def save_legal_document(
                 provision.text = provision_data["text"]
                 updated += 1
 
+        existing_provisions = (
+            db.query(LegalProvisionDB)
+            .filter(LegalProvisionDB.version_id == legal_version.version_id)
+            .all()
+        )
+        removed = 0
+        for existing in existing_provisions:
+            if str(existing.article_number) not in imported_numbers:
+                db.delete(existing)
+                removed += 1
+
         db.commit()
 
         return {
@@ -108,6 +137,7 @@ def save_legal_document(
             "version_id": legal_version.version_id,
             "inserted_articles": inserted,
             "updated_articles": updated,
+            "removed_articles": removed,
             "total_articles": len(provisions),
         }
 
@@ -155,10 +185,13 @@ def search_legal_provisions(
                 LegalProvisionDB.text.ilike(f"%{search_text}%"),
             ),
         )
-        .order_by(LegalProvisionDB.article_number)
-        .limit(limit)
         .all()
     )
+
+    ordered = sorted(
+        provisions,
+        key=lambda p: (_article_sort_key(p.article_number), str(p.article_number)),
+    )[:limit]
 
     return [
         {
@@ -166,5 +199,5 @@ def search_legal_provisions(
             "title": provision.title,
             "text": provision.text,
         }
-        for provision in provisions
+        for provision in ordered
     ]

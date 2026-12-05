@@ -376,10 +376,7 @@ def _parse_date(value):
 
 def _normalize_delivery_day_type(value):
     raw = str(value or "").strip().casefold()
-    if raw in {
-        "", "не указано", "не указан", "не указана",
-        "не задано", "нет данных", "н/д", "-", "—",
-    }:
+    if raw in {"", "не указано"}:
         return "не указано"
 
     aliases = {
@@ -388,11 +385,17 @@ def _normalize_delivery_day_type(value):
         "рабочие дни": "рабочие",
         "рабочий день": "рабочие",
         "рабочих дней": "рабочие",
+        "р.д.": "рабочие",
+        "раб.дн.": "рабочие",
+        "раб. дн.": "рабочие",
         "календарные": "календарные",
         "календарных": "календарные",
         "календарные дни": "календарные",
         "календарный день": "календарные",
         "календарных дней": "календарные",
+        "к.д.": "календарные",
+        "кал.дн.": "календарные",
+        "кал. дн.": "календарные",
     }
     normalized = aliases.get(raw)
     if normalized is None:
@@ -465,12 +468,14 @@ def parse_price_list(
                 f"Некорректный номер столбца для поля {field}"
             )
 
-    if (
-        not isinstance(default_currency, str)
-        or len(default_currency.strip()) != 3
-    ):
+    if not isinstance(default_currency, str):
         raise ValueError(
             "Валюта по умолчанию должна состоять из трёх символов"
+        )
+    default_currency = default_currency.strip().upper()
+    if len(default_currency) != 3 or not default_currency.isalpha():
+        raise ValueError(
+            "Валюта по умолчанию должна состоять из трёх букв"
         )
 
     path = Path(file_path)

@@ -10,12 +10,31 @@ from app.ai.gemini import generate_text
 
 logger = logging.getLogger(__name__)
 
+BATCH_SIZE = 15
 
 VALID_STATUSES = {
     "Подтверждает",
     "Противоречит",
     "Недостаточно данных",
 }
+
+
+def _strip_markdown_fences(raw_text: str) -> str:
+    """Снимает внешние markdown-ограждения блока кода с ответа модели."""
+    text = raw_text.strip()
+    fence_match = re.match(r"^```(?:json)?[ \t]*\r?\n(.*?)\r?\n```[ \t]*$", text, re.DOTALL | re.IGNORECASE)
+    if fence_match:
+        return fence_match.group(1).strip()
+
+    if text.lower().startswith("```json"):
+        text = text[7:].lstrip("\r\n")
+    elif text.startswith("```"):
+        text = text[3:].lstrip("\r\n")
+
+    if text.endswith("```"):
+        text = text[:-3].rstrip("\r\n")
+
+    return text.strip()
 
 
 def collect_evidence(analysis) -> list[dict]:
@@ -113,17 +132,8 @@ def _save_validation_error(error: Exception) -> str:
         return file.name
 
 
-async def validate_evidence_relevance(analysis) -> None:
-    """
-    Проверяет смысловое соответствие цитат утверждениям одним запросом Gemini.
-
-    Ошибка проверки не прерывает технический анализ: все затронутые
-    доказательства получают безопасный статус «Проверка не выполнена».
-    """
-
-    collected = collect_evidence(analysis)
-    if not collected:
-        return
+async def _validate_evidence_batch(batch: list[dict]) -> None:
+    """Проверяет смысловое соответствие одного батча пар «утверждение — цитата»."""
 
     request_items = [
         {
@@ -131,7 +141,7 @@ async def validate_evidence_relevance(analysis) -> None:
             "claim": item["claim"],
             "quote": item["quote"],
         }
-        for item in collected
+        for item in batch
     ]
 
     prompt = f"""
@@ -189,17 +199,8 @@ async def validate_evidence_relevance(analysis) -> None:
         if not isinstance(response, str):
             raise ValueError("Ответ Gemini должен быть строкой")
 
-        response = response.strip()
-
-        if response.startswith("```json"):
-            response = response[7:]
-        elif response.startswith("```"):
-            response = response[3:]
-
-        if response.endswith("```"):
-            response = response[:-3]
-
-        parsed = json.loads(response.strip())
+        cleaned = _strip_markdown_fences(response)
+        parsed = json.loads(cleaned)
 
         if not isinstance(parsed, dict):
             raise ValueError("Ответ должен быть JSON-объектом")
@@ -225,14 +226,14 @@ async def validate_evidence_relevance(analysis) -> None:
             )
 
         _mark_check_failed(
-            collected,
+            batch,
             "Не удалось получить или разобрать результат смысловой проверки.",
         )
         return
 
     expected_ids = {
         item["id"]: item["evidence_object"]
-        for item in collected
+        for item in batch
     }
     received_ids = set()
 
@@ -273,3 +274,20 @@ async def validate_evidence_relevance(analysis) -> None:
             evidence.relevance_explanation = (
                 "Gemini не вернул результат для этой пары."
             )
+
+
+async def validate_evidence_relevance(analysis) -> None:
+    """
+    Проверяет смысловое соответствие цитат утверждениям батчами через Gemini.
+
+    Ошибка проверки не прерывает технический анализ: затронутые батчем
+    доказательства получают безопасный статус «Проверка не выполнена».
+    """
+
+    collected = collect_evidence(analysis)
+    if not collected:
+        return
+
+    for start in range(0, len(collected), BATCH_SIZE):
+        batch = collected[start:start + BATCH_SIZE]
+        await _validate_evidence_batch(batch)

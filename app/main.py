@@ -779,6 +779,21 @@ def get_commercial_product_duplicates(
                     continue
 
                 matching_attributes = []
+                first_attributes = technical_data_by_product_id[first["id"]]["technical_attributes"] or {}
+                second_attributes = technical_data_by_product_id[second["id"]]["technical_attributes"] or {}
+
+                if isinstance(first_attributes, dict) and isinstance(second_attributes, dict):
+                    common_keys = first_attributes.keys() & second_attributes.keys()
+                    technical_conflict = any(
+                        normalize_attribute_value(first_attributes[key]) is not None
+                        and normalize_attribute_value(second_attributes[key]) is not None
+                        and normalize_attribute_value(first_attributes[key])
+                            != normalize_attribute_value(second_attributes[key])
+                        for key in common_keys
+                    )
+                    if technical_conflict:
+                        continue
+
                 for field in ("category", "unit"):
                     first_value = _normalize(first[field])
                     second_value = _normalize(second[field])
@@ -1012,6 +1027,250 @@ def update_product_duplicate_review(
     return _duplicate_review_payload(db, review)
 
 
+@app.post("/commercial/products/duplicate-reviews/{review_id}/merge")
+def merge_product_duplicate_review(
+    review_id: int,
+    payload: dict = None,
+    db: Session = Depends(get_db),
+):
+    """Объединяет пару дублей Product в мастер-карточку без потери истории предложений."""
+
+    payload = payload or {}
+    if not isinstance(payload, dict) or set(payload) - {"master_product_id", "comment"}:
+        raise HTTPException(
+            status_code=422,
+            detail="Ожидаются необязательные поля master_product_id и comment",
+        )
+
+    review = db.get(ProductDuplicateReviewDB, review_id)
+    if review is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Запись проверки дублей не найдена",
+        )
+
+    pair_ids = {review.product_id_1, review.product_id_2}
+    master_product_id = payload.get("master_product_id", review.product_id_1)
+    if (
+        isinstance(master_product_id, bool)
+        or not isinstance(master_product_id, int)
+        or master_product_id not in pair_ids
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="master_product_id должен совпадать с одним из товаров пары",
+        )
+
+    duplicate_product_id = (
+        review.product_id_2 if master_product_id == review.product_id_1 else review.product_id_1
+    )
+
+    master = db.get(ProductDB, master_product_id)
+    duplicate = db.get(ProductDB, duplicate_product_id)
+    if master is None or duplicate is None:
+        raise HTTPException(status_code=404, detail="Товар из пары не найден")
+
+    for field in (
+        "article_number",
+        "manufacturer_id",
+        "description",
+        "technical_characteristics",
+        "unit",
+        "category",
+    ):
+        if getattr(master, field) in (None, "") and getattr(duplicate, field) not in (None, ""):
+            setattr(master, field, getattr(duplicate, field))
+
+    if isinstance(duplicate.technical_attributes, dict) and duplicate.technical_attributes:
+        merged_attrs = dict(master.technical_attributes or {})
+        for k, v in duplicate.technical_attributes.items():
+            if k not in merged_attrs or merged_attrs[k] in (None, ""):
+                merged_attrs[k] = v
+        master.technical_attributes = merged_attrs
+
+    moved_offers = (
+        db.query(SupplierOfferDB)
+        .filter(SupplierOfferDB.product_id == duplicate_product_id)
+        .update({"product_id": master_product_id}, synchronize_session=False)
+    )
+    moved_mappings = (
+        db.query(SupplierProductMappingDB)
+        .filter(SupplierProductMappingDB.product_id == duplicate_product_id)
+        .update({"product_id": master_product_id}, synchronize_session=False)
+    )
+    moved_import_rows = (
+        db.query(PriceListImportRowDB)
+        .filter(PriceListImportRowDB.product_id == duplicate_product_id)
+        .update({"product_id": master_product_id}, synchronize_session=False)
+    )
+    moved_matches = (
+        db.query(CommercialMatchDB)
+        .filter(CommercialMatchDB.product_id == duplicate_product_id)
+        .update({"product_id": master_product_id}, synchronize_session=False)
+    )
+
+    confirmed_status = next(
+        (s for s in DUPLICATE_REVIEW_STATUSES if "дубл" in s.lower() and "не " not in s.lower()),
+        review.status,
+    )
+    review.status = confirmed_status
+    if "comment" in payload:
+        review.comment = payload["comment"]
+    review.reviewed_at = datetime.now()
+
+    db.commit()
+    db.refresh(review)
+
+    return {
+        "review": _duplicate_review_payload(db, review),
+        "master_product_id": master_product_id,
+        "merged_product_id": duplicate_product_id,
+        "moved_offers": moved_offers,
+        "moved_mappings": moved_mappings,
+        "moved_import_rows": moved_import_rows,
+        "moved_matches": moved_matches,
+    }
+
+
+@app.get("/commercial/suppliers/{supplier_id}/offers-freshness")
+def get_supplier_offers_freshness(
+    supplier_id: int,
+    expiring_within_days: int = 7,
+    product_id: int | None = None,
+    db: Session = Depends(get_db),
+):
+    """Возвращает сводку актуальности и сроков действия предложений поставщика."""
+
+    from app.commercial.service import get_supplier_offers_freshness_summary
+
+    try:
+        summary = get_supplier_offers_freshness_summary(
+            db=db,
+            supplier_id=supplier_id,
+            expiring_within_days=expiring_within_days,
+            product_id=product_id,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        status = 404 if "не найден" in msg else 422
+        raise HTTPException(status_code=status, detail=msg)
+
+    def _serialize_offer(offer):
+        return {
+            "id": offer.id,
+            "product_id": offer.product_id,
+            "supplier_id": offer.supplier_id,
+            "unit": offer.unit,
+            "price_per_unit": float(offer.price_per_unit) if offer.price_per_unit is not None else None,
+            "stock_quantity": float(offer.stock_quantity) if offer.stock_quantity is not None else None,
+            "verification_status": offer.verification_status,
+            "valid_until": offer.valid_until.isoformat() if offer.valid_until is not None else None,
+        }
+
+    return {
+        "supplier_id": summary["supplier_id"],
+        "product_id": summary["product_id"],
+        "expiring_within_days": summary["expiring_within_days"],
+        "total_active_offers": summary["total_active_offers"],
+        "expired_count": summary["expired_count"],
+        "expiring_soon_count": summary["expiring_soon_count"],
+        "valid_count": summary["valid_count"],
+        "no_expiry_count": summary["no_expiry_count"],
+        "expiring_soon_offer_ids": summary["expiring_soon_offer_ids"],
+        "expired_offer_ids": summary["expired_offer_ids"],
+        "nearest_expiration_at": (
+            summary["nearest_expiration_at"].isoformat()
+            if summary.get("nearest_expiration_at") is not None
+            else None
+        ),
+        "expired_offers": [_serialize_offer(o) for o in summary["expired_offers"]],
+        "expiring_soon_offers": [_serialize_offer(o) for o in summary["expiring_soon_offers"]],
+    }
+
+
+@app.get("/commercial/suppliers/{supplier_id}/imports")
+def list_supplier_imports(
+    supplier_id: int,
+    db: Session = Depends(get_db),
+):
+    # История импортов прайс-листов поставщика, новые первыми.
+    if db.get(SupplierDB, supplier_id) is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Поставщик не найден",
+        )
+
+    imports = (
+        db.query(PriceListImportDB)
+        .filter(PriceListImportDB.supplier_id == supplier_id)
+        .order_by(
+            PriceListImportDB.created_at.desc(),
+            PriceListImportDB.id.desc(),
+        )
+        .all()
+    )
+
+    return {
+        "supplier_id": supplier_id,
+        "count": len(imports),
+        "imports": [
+            {
+                "import_id": item.id,
+                "file_name": item.file_name,
+                "file_hash": item.file_hash,
+                "sheet_name": item.sheet_name,
+                "status": item.status,
+                "total_rows": item.total_rows,
+                "imported_rows": item.imported_rows,
+                "error_rows": item.error_rows,
+                "created_at": item.created_at,
+                "completed_at": item.completed_at,
+            }
+            for item in imports
+        ],
+    }
+
+
+@app.get("/commercial/imports/{import_id}/errors")
+def get_import_error_rows(
+    import_id: int,
+    db: Session = Depends(get_db),
+):
+    """Возвращает строки импорта, не разобранные из-за ошибок, с причинами."""
+
+    if db.get(PriceListImportDB, import_id) is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Импорт не найден",
+        )
+
+    rows = (
+        db.query(PriceListImportRowDB)
+        .filter(
+            PriceListImportRowDB.import_id == import_id,
+            PriceListImportRowDB.status == "Ошибка",
+        )
+        .order_by(PriceListImportRowDB.source_row.asc())
+        .all()
+    )
+
+    return {
+        "import_id": import_id,
+        "count": len(rows),
+        "rows": [
+            {
+                "row_id": row.id,
+                "source_row": row.source_row,
+                "article_number": row.source_article_number,
+                "name": row.source_name,
+                "error": row.error,
+                "source_values": row.source_values,
+            }
+            for row in rows
+        ],
+    }
+
+
 @app.get("/commercial/imports/{import_id}/unmatched")
 def get_unmatched_import_rows(
     import_id: int,
@@ -1051,11 +1310,251 @@ def get_unmatched_import_rows(
                 "unit": row.unit,
                 "available_quantity": row.available_quantity,
                 "delivery_time_days": row.delivery_time_days,
+                "delivery_time_day_type": row.delivery_time_day_type,
+                "delivery_start_event": row.delivery_start_event,
                 "valid_until": row.valid_until,
                 "status": row.status,
             }
             for row in rows
         ],
+    }
+
+
+@app.post("/commercial/analyses/{analysis_id}/matches/suggest-analogs")
+def suggest_catalog_analogs_for_analysis(
+    analysis_id: int,
+    payload: dict | None = None,
+    db: Session = Depends(get_db),
+):
+    """Подбирает потенциальные аналоги из каталога для незакрытых позиций анализа без конфликта обязательных характеристик."""
+    from app.database import TenderRequirementDB
+    from app.commercial.matcher import compare_product_to_requirement
+
+    body = payload if isinstance(payload, dict) else {}
+    limit_per_item = body.get("limit_per_item", 1)
+    if isinstance(limit_per_item, bool) or not isinstance(limit_per_item, int) or limit_per_item < 1 or limit_per_item > 10:
+        raise HTTPException(
+            status_code=422,
+            detail="limit_per_item должен быть целым числом от 1 до 10",
+        )
+
+    analysis = db.get(CommercialAnalysisDB, analysis_id)
+    if analysis is None:
+        raise HTTPException(status_code=404, detail="Коммерческий анализ не найден")
+
+    target_matches = (
+        db.query(CommercialMatchDB)
+        .filter(
+            CommercialMatchDB.analysis_id == analysis_id,
+            CommercialMatchDB.match_status != "Полное соответствие",
+        )
+        .order_by(CommercialMatchDB.id.asc())
+        .all()
+    )
+
+    products = db.query(ProductDB).all()
+    offers = (
+        db.query(SupplierOfferDB)
+        .filter(SupplierOfferDB.price.isnot(None))
+        .order_by(SupplierOfferDB.price.asc(), SupplierOfferDB.id.asc())
+        .all()
+    )
+    cheapest_offer_by_product: dict[int, SupplierOfferDB] = {}
+    for off in offers:
+        if off.product_id not in cheapest_offer_by_product:
+            cheapest_offer_by_product[off.product_id] = off
+
+    suggestions = []
+    req_ids = [
+        m.tender_requirement_id
+        for m in target_matches
+        if getattr(m, "tender_requirement_id", None) is not None
+    ]
+    reqs_by_id: dict[int, TenderRequirementDB] = {}
+    if req_ids:
+        for req_row in db.query(TenderRequirementDB).filter(TenderRequirementDB.id.in_(req_ids)).all():
+            reqs_by_id[req_row.id] = req_row
+
+    for match in target_matches:
+        req_id = getattr(match, "tender_requirement_id", None)
+        req = reqs_by_id.get(req_id) if req_id is not None else None
+        req_attrs = []
+        req_unit = None
+        if req is not None and isinstance(getattr(req, "attributes", None), dict):
+            raw_attrs = req.attributes.get("attributes")
+            if isinstance(raw_attrs, list):
+                req_attrs = raw_attrs
+            raw_u = req.attributes.get("unit")
+            if isinstance(raw_u, str) and raw_u.strip():
+                req_unit = raw_u.strip().casefold()
+
+        scored_candidates = []
+        for prod in products:
+            cmp_res = compare_product_to_requirement(
+                req_attrs,
+                getattr(prod, "technical_attributes", None),
+            )
+            discrepancies = cmp_res.get("discrepancies") or []
+            if discrepancies:
+                continue
+
+            confirmed = cmp_res.get("confirmed_characteristics") or []
+            missing = cmp_res.get("missing_characteristics") or []
+            prod_unit = (getattr(prod, "unit", None) or "").strip().casefold()
+            unit_bonus = 1 if (req_unit and prod_unit and req_unit == prod_unit) else 0
+            score = len(confirmed) * 10 + unit_bonus - len(missing)
+
+            if len(confirmed) > 0 or unit_bonus > 0:
+                scored_candidates.append((score, len(confirmed), prod, confirmed, missing))
+
+        scored_candidates.sort(key=lambda item: (item[0], item[1], -item[2].id), reverse=True)
+        top_candidates = scored_candidates[:limit_per_item]
+
+        if top_candidates:
+            best_score, _, best_prod, best_conf, best_miss = top_candidates[0]
+            best_offer = cheapest_offer_by_product.get(best_prod.id)
+
+            match.product_id = best_prod.id
+            if best_offer is not None:
+                match.offer_id = best_offer.id
+                match.unit_price = best_offer.price
+            match.match_status = "Потенциальный аналог"
+            match.confirmed_characteristics = json.dumps(best_conf, ensure_ascii=False)
+            match.missing_characteristics = json.dumps(best_miss, ensure_ascii=False)
+
+        suggestions.append({
+            "match_id": match.id,
+            "tender_requirement_id": match.tender_requirement_id,
+            "assigned_status": "Потенциальный аналог" if top_candidates else match.match_status,
+            "candidates": [
+                {
+                    "product_id": cand_prod.id,
+                    "name": cand_prod.name,
+                    "article_number": cand_prod.article_number,
+                    "match_type": "Потенциальный аналог",
+                    "score": cand_score,
+                    "confirmed_characteristics": cand_conf,
+                    "missing_characteristics": cand_miss,
+                    "offer_id": cheapest_offer_by_product[cand_prod.id].id if cand_prod.id in cheapest_offer_by_product else None,
+                }
+                for cand_score, _, cand_prod, cand_conf, cand_miss in top_candidates
+            ],
+        })
+
+    db.commit()
+
+    return {
+        "analysis_id": analysis_id,
+        "processed_matches_count": len(target_matches),
+        "analog_assigned_count": sum(1 for s in suggestions if s["candidates"]),
+        "suggestions": suggestions,
+    }
+
+
+@app.post("/commercial/imports/{import_id}/auto-match")
+def auto_match_import_rows(
+    import_id: int,
+    db: Session = Depends(get_db),
+):
+    """Автоматически привязывает строки импорта с однозначным совпадением артикула."""
+
+    import_record = db.get(PriceListImportDB, import_id)
+    if import_record is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Импорт не найден",
+        )
+
+    def _norm_art(val: str | None) -> str:
+        if not val:
+            return ""
+        return re.sub(r"[\s\-_/\\.]+", "", str(val).strip().casefold())
+
+    mappings = (
+        db.query(SupplierProductMappingDB)
+        .filter(SupplierProductMappingDB.supplier_id == import_record.supplier_id)
+        .all()
+    )
+    mapping_by_art: dict[str, set[int]] = {}
+    for m in mappings:
+        key = m.normalized_supplier_article_number or _norm_art(m.supplier_article_number)
+        if key and m.product_id is not None:
+            mapping_by_art.setdefault(key, set()).add(m.product_id)
+
+    products_by_art: dict[str, list[int]] = {}
+    for prod_id, prod_art in db.query(ProductDB.id, ProductDB.article_number).filter(
+        ProductDB.article_number.isnot(None)
+    ).all():
+        key = _norm_art(prod_art)
+        if key:
+            products_by_art.setdefault(key, []).append(prod_id)
+
+    unmatched_rows = (
+        db.query(PriceListImportRowDB)
+        .filter(
+            PriceListImportRowDB.import_id == import_id,
+            PriceListImportRowDB.status == "Требует сопоставления",
+        )
+        .order_by(PriceListImportRowDB.source_row.asc())
+        .all()
+    )
+
+    matched_items = []
+    skipped_items = []
+
+    for row in unmatched_rows:
+        if row.price is None:
+            skipped_items.append({"row_id": row.id, "source_row": row.source_row, "reason": "missing_price"})
+            continue
+
+        norm_art = _norm_art(row.source_article_number)
+        if not norm_art:
+            skipped_items.append({"row_id": row.id, "source_row": row.source_row, "reason": "missing_article"})
+            continue
+
+        mapped_ids = mapping_by_art.get(norm_art, set())
+        target_product_id = None
+        match_source = None
+        if len(mapped_ids) == 1:
+            target_product_id = next(iter(mapped_ids))
+            match_source = "supplier_mapping"
+        elif len(mapped_ids) > 1:
+            skipped_items.append({"row_id": row.id, "source_row": row.source_row, "reason": "ambiguous_mapping"})
+            continue
+
+        if target_product_id is None:
+            candidates = products_by_art.get(norm_art, [])
+            if len(candidates) == 1:
+                target_product_id = candidates[0]
+                match_source = "catalog_article"
+            elif len(candidates) > 1:
+                skipped_items.append({"row_id": row.id, "source_row": row.source_row, "reason": "ambiguous_article"})
+                continue
+            else:
+                skipped_items.append({"row_id": row.id, "source_row": row.source_row, "reason": "not_found"})
+                continue
+
+        result = match_import_row(
+            db,
+            import_id=import_id,
+            row_id=row.id,
+            product_id=target_product_id,
+        )
+        matched_items.append({
+            "row_id": row.id,
+            "source_row": row.source_row,
+            "product_id": target_product_id,
+            "match_source": match_source,
+            "result": result,
+        })
+
+    return {
+        "import_id": import_id,
+        "processed_count": len(unmatched_rows),
+        "matched_count": len(matched_items),
+        "skipped_count": len(skipped_items),
+        "matched": matched_items,
+        "skipped": skipped_items,
     }
 
 
@@ -1263,8 +1762,12 @@ def discover_eis_tenders(
     if page < 1:
         raise HTTPException(status_code=422, detail="page must be greater than or equal to 1")
 
+    normalized_query = query.strip() if isinstance(query, str) else None
+    if normalized_query == "":
+        normalized_query = None
+
     try:
-        items = EIS44FZClient().search(query=query, page=page)
+        items = EIS44FZClient().search(query=normalized_query, page=page)
         saved = import_results(db, items)
     except httpx.HTTPError as exc:
         raise HTTPException(
@@ -1315,6 +1818,160 @@ def create_tender(
     }
 
 
+@app.get("/tenders/{tender_ref}/summary")
+def get_tender_summary(
+    tender_ref: str,
+    db: Session = Depends(get_db),
+):
+    """Возвращает агрегированную сводку по тендеру для Telegram и n8n."""
+    from decimal import Decimal, ROUND_HALF_UP
+    from app.database import TenderAnalysisDB
+
+    def _q2(val):
+        if val is None:
+            return None
+        d = val if isinstance(val, Decimal) else Decimal(str(val))
+        return float(d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+    tender = db.query(TenderDB).filter(TenderDB.tender_id == tender_ref).first()
+    if tender is None and tender_ref.isdigit():
+        tender = db.query(TenderDB).filter(TenderDB.id == int(tender_ref)).first()
+
+    if tender is None:
+        raise HTTPException(status_code=404, detail="Тендер не найден")
+
+    documents = (
+        db.query(TenderDocumentDB)
+        .filter(TenderDocumentDB.tender_id == tender.id)
+        .order_by(TenderDocumentDB.id.desc())
+        .all()
+    )
+    doc_ids = [doc.id for doc in documents]
+
+    analysis_cols = set(TenderAnalysisDB.__table__.columns.keys())
+    latest_tender_analysis = None
+    analysis_query = db.query(TenderAnalysisDB)
+    if "document_id" in analysis_cols and doc_ids:
+        latest_tender_analysis = (
+            analysis_query.filter(TenderAnalysisDB.document_id.in_(doc_ids))
+            .order_by(TenderAnalysisDB.id.desc())
+            .first()
+        )
+    elif "tender_id" in analysis_cols and tender.tender_id:
+        latest_tender_analysis = (
+            analysis_query.filter(TenderAnalysisDB.tender_id == tender.tender_id)
+            .order_by(TenderAnalysisDB.id.desc())
+            .first()
+        )
+
+    latest_comm_analysis = (
+        db.query(CommercialAnalysisDB)
+        .filter(CommercialAnalysisDB.tender_id == tender.tender_id)
+        .order_by(CommercialAnalysisDB.id.desc())
+        .first()
+    )
+
+    matches_summary = {
+        "total": 0,
+        "by_status": {},
+    }
+    latest_proposal_data = None
+
+    if latest_comm_analysis is not None:
+        matches = (
+            db.query(CommercialMatchDB)
+            .filter(CommercialMatchDB.analysis_id == latest_comm_analysis.id)
+            .all()
+        )
+        by_status: dict[str, int] = {}
+        for m in matches:
+            st = getattr(m, "match_status", None) or "Не указан"
+            by_status[st] = by_status.get(st, 0) + 1
+        matches_summary = {
+            "total": len(matches),
+            "by_status": by_status,
+        }
+
+        proposal = (
+            db.query(CommercialProposalDB)
+            .filter(CommercialProposalDB.commercial_analysis_id == latest_comm_analysis.id)
+            .order_by(CommercialProposalDB.version.desc())
+            .first()
+        )
+        if proposal is not None:
+            latest_proposal_data = {
+                "id": proposal.id,
+                "version": proposal.version,
+                "status": proposal.status,
+                "currency": proposal.currency,
+                "total_amount": _q2(proposal.total_amount),
+                "known_total_amount": _q2(proposal.known_total_amount),
+                "issues": proposal.issues or [],
+                "generated_at": proposal.generated_at,
+                "export_urls": {
+                    "docx": f"/commercial/proposals/{proposal.id}/export/docx",
+                    "xlsx": f"/commercial/proposals/{proposal.id}/export/xlsx",
+                },
+            }
+
+    tender_analysis_payload = None
+    if latest_tender_analysis is not None:
+        res_json = getattr(latest_tender_analysis, "result_json", None)
+        summary_text = None
+        if isinstance(res_json, dict):
+            summary_text = res_json.get("summary") or res_json.get("executive_summary")
+        tender_analysis_payload = {
+            "id": latest_tender_analysis.id,
+            "document_id": getattr(latest_tender_analysis, "document_id", None),
+            "analysis_type": getattr(latest_tender_analysis, "analysis_type", None),
+            "status": getattr(latest_tender_analysis, "status", None),
+            "semantic_validation_status": getattr(latest_tender_analysis, "semantic_validation_status", None),
+            "summary": summary_text,
+            "error": getattr(latest_tender_analysis, "error", None),
+        }
+
+    return {
+        "tender": {
+            "id": tender.id,
+            "tender_id": tender.tender_id,
+            "title": tender.title,
+            "customer": tender.customer,
+            "price": _q2(tender.price),
+            "region": tender.region,
+            "law": tender.law,
+            "status": tender.status,
+            "application_start": tender.application_start,
+            "application_end": tender.application_end,
+            "price_procedure_date": tender.price_procedure_date,
+            "results_date": tender.results_date,
+        },
+        "documents": [
+            {
+                "id": doc.id,
+                "document_uuid": doc.document_uuid,
+                "original_name": getattr(doc, "original_name", None),
+                "processing_status": getattr(doc, "processing_status", None),
+                "detected_extension": getattr(doc, "detected_extension", None),
+                "size_bytes": getattr(doc, "size_bytes", None),
+            }
+            for doc in documents
+        ],
+        "tender_analysis": tender_analysis_payload,
+        "commercial_analysis": (
+            {
+                "id": latest_comm_analysis.id,
+                "status": latest_comm_analysis.status,
+                "total_purchase_cost": _q2(latest_comm_analysis.total_purchase_cost),
+                "additional_costs": _q2(latest_comm_analysis.additional_costs),
+                "contract_revenue": _q2(latest_comm_analysis.contract_revenue),
+                "gross_profit": _q2(latest_comm_analysis.gross_profit),
+                "matches": matches_summary,
+            }
+            if latest_comm_analysis is not None
+            else None
+        ),
+        "latest_proposal": latest_proposal_data,
+    }
 @app.get("/tenders")
 def get_tenders(db: Session = Depends(get_db)):
     tenders = (
@@ -1667,10 +2324,44 @@ def calculate_commercial_analysis_endpoint(
         .all()
     )
 
+    calc_now = datetime.now()
+    product_ids = {m.product_id for m in matches if m.product_id}
+    offer_ids = {m.offer_id for m in matches if m.offer_id}
+
+    products_by_id = {}
+    if product_ids:
+        products_by_id = {
+            p.id: p
+            for p in db.query(ProductDB).filter(ProductDB.id.in_(product_ids)).all()
+        }
+
+    offers_by_id = {}
+    if offer_ids:
+        offers_by_id = {
+            o.id: o
+            for o in db.query(SupplierOfferDB).filter(SupplierOfferDB.id.in_(offer_ids)).all()
+        }
+
+    latest_verifications_by_offer = {}
+    if offer_ids and "SupplierOfferVerificationDB" in globals():
+        ver_rows = (
+            db.query(SupplierOfferVerificationDB)
+            .filter(SupplierOfferVerificationDB.offer_id.in_(offer_ids))
+            .order_by(
+                SupplierOfferVerificationDB.offer_id,
+                SupplierOfferVerificationDB.verified_at.desc(),
+                SupplierOfferVerificationDB.id.desc(),
+            )
+            .all()
+        )
+        for v_row in ver_rows:
+            if v_row.offer_id not in latest_verifications_by_offer:
+                latest_verifications_by_offer[v_row.offer_id] = v_row
+
     items = []
     for match in matches:
-        product = db.get(ProductDB, match.product_id) if match.product_id else None
-        offer = db.get(SupplierOfferDB, match.offer_id) if match.offer_id else None
+        product = products_by_id.get(match.product_id) if match.product_id else None
+        offer = offers_by_id.get(match.offer_id) if match.offer_id else None
 
         match_currency = str(match.currency or "").strip().upper()
         offer_currency = (
@@ -1678,12 +2369,33 @@ def calculate_commercial_analysis_endpoint(
             if offer is not None
             else ""
         )
-        price_verified = (
+        offer_product_ok = (
             offer is not None
+            and (match.product_id is None or offer.product_id == match.product_id)
+        )
+        latest_ver = (
+            latest_verifications_by_offer.get(offer.id)
+            if offer is not None
+            else None
+        )
+        verification_history_ok = (
+            latest_ver is None
+            or getattr(latest_ver, "verification_status", None) == "Подтверждено"
+        )
+        has_valid_numbers = (
+            match.estimated_quantity is not None
+            and match.estimated_unit_price is not None
+            and match.estimated_total_price is not None
+        )
+        price_verified = bool(
+            offer is not None
+            and offer_product_ok
             and offer.verification_status == "Подтверждено"
-            and (offer.valid_until is None or offer.valid_until >= datetime.now())
+            and verification_history_ok
+            and (offer.valid_until is None or offer.valid_until >= calc_now)
             and offer_currency == "RUB"
             and match_currency == "RUB"
+            and has_valid_numbers
         )
 
         items.append({
@@ -1848,6 +2560,182 @@ async def run_full_document_analysis(
     }
 
 
+@app.post("/documents/{document_id}/auto-quote")
+async def run_document_auto_quote(
+    document_id: int,
+    payload: dict,
+    db: Session = Depends(get_db),
+):
+    """Сквозной пайплайн: тех. анализ -> подбор -> расчёт экономики -> авто-КП."""
+
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=422,
+            detail="Тело запроса должно быть JSON-объектом",
+        )
+
+    allowed_fields = {
+        "commercial_analysis_id",
+        "contract_revenue",
+        "additional_costs",
+    }
+    if set(payload) - allowed_fields or "commercial_analysis_id" not in payload:
+        raise HTTPException(
+            status_code=422,
+            detail="Ожидается commercial_analysis_id и опционально contract_revenue, additional_costs",
+        )
+
+    commercial_analysis_id = payload["commercial_analysis_id"]
+    full_result = await run_full_document_analysis(
+        document_id=document_id,
+        payload={"commercial_analysis_id": commercial_analysis_id},
+        db=db,
+    )
+
+    calculation_result = None
+    if payload.get("contract_revenue") is not None:
+        calculation_result = calculate_commercial_analysis_endpoint(
+            analysis_id=commercial_analysis_id,
+            payload={
+                "contract_revenue": payload["contract_revenue"],
+                "additional_costs": payload.get("additional_costs", 0),
+            },
+            db=db,
+        )
+
+    tender_analysis_id = full_result["document_analysis"]["analysis_id"]
+    proposal_result = None
+    proposal_skipped_reason = None
+    try:
+        proposal_result = create_commercial_proposal_endpoint(
+            analysis_id=commercial_analysis_id,
+            payload={
+                "tender_analysis_id": tender_analysis_id,
+                "selection_mode": "automatic",
+            },
+            db=db,
+        )
+    except HTTPException as exc:
+        if exc.status_code in {400, 409, 422}:
+            proposal_skipped_reason = exc.detail
+        else:
+            raise
+
+    skip_reasons = []
+    skipped_items = []
+    if proposal_skipped_reason is not None:
+        skip_reasons.append(str(proposal_skipped_reason))
+
+    if isinstance(proposal_result, dict):
+        for field in ("skipped_items", "excluded_items", "unmatched_items", "items"):
+            entries = proposal_result.get(field)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                reason = (
+                    entry.get("skip_reason")
+                    or entry.get("reason")
+                    or entry.get("status_reason")
+                    or entry.get("price_status")
+                )
+                status = entry.get("status")
+                if reason and status not in (None, "OK", "INCLUDED", "READY"):
+                    skip_reasons.append(str(reason))
+                    skipped_items.append({
+                        "requirement_id": entry.get("requirement_id"),
+                        "product_id": entry.get("product_id"),
+                        "status": status,
+                        "reason": str(reason),
+                    })
+
+    reason_counts = {}
+    for reason in skip_reasons:
+        reason_counts[reason] = reason_counts.get(reason, 0) + 1
+
+    proposal_skip_summary = {
+        "has_skips": bool(skip_reasons),
+        "total_skipped": len(skip_reasons),
+        "reason_counts": reason_counts,
+        "skipped_items": skipped_items,
+    }
+
+    skip_reasons = []
+    skipped_items = []
+    if proposal_skipped_reason is not None:
+        skip_reasons.append(str(proposal_skipped_reason))
+
+    if isinstance(proposal_result, dict):
+        for field in ("skipped_items", "excluded_items", "unmatched_items", "items"):
+            entries = proposal_result.get(field)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                reason = (
+                    entry.get("skip_reason")
+                    or entry.get("reason")
+                    or entry.get("status_reason")
+                    or entry.get("price_status")
+                )
+                status = entry.get("status")
+                if reason and status not in (None, "OK", "INCLUDED", "READY"):
+                    skip_reasons.append(str(reason))
+                    skipped_items.append({
+                        "requirement_id": entry.get("requirement_id"),
+                        "product_id": entry.get("product_id"),
+                        "status": status,
+                        "reason": str(reason),
+                    })
+
+    reason_counts = {}
+    for reason in skip_reasons:
+        reason_counts[reason] = reason_counts.get(reason, 0) + 1
+
+    proposal_skip_summary = {
+        "has_skips": bool(skip_reasons),
+        "total_skipped": len(skip_reasons),
+        "reason_counts": reason_counts,
+        "skipped_items": skipped_items,
+    }
+
+    expiring_items = []
+    for _src in (full_result, proposal_result):
+        if not isinstance(_src, dict):
+            continue
+        for _key, _rows in _src.items():
+            if not isinstance(_rows, list):
+                continue
+            for _entry in _rows:
+                if not isinstance(_entry, dict):
+                    continue
+                if _entry.get('is_expiring_soon'):
+                    expiring_items.append({
+                        'source_key': _key,
+                        'requirement_id': _entry.get('requirement_id'),
+                        'product_id': _entry.get('product_id'),
+                        'offer_id': _entry.get('offer_id') or _entry.get('id'),
+                        'supplier_id': _entry.get('supplier_id'),
+                        'valid_until': _entry.get('valid_until'),
+                    })
+    expiring_offers_summary = {
+        'has_expiring_soon': bool(expiring_items),
+        'total_expiring_soon': len(expiring_items),
+        'items': expiring_items,
+    }
+    return {
+        "document_analysis": full_result["document_analysis"],
+        "commercial_match_run": full_result["commercial_match_run"],
+        "commercial_calculation": calculation_result,
+        "proposal": proposal_result,
+        "proposal_skipped_reason": proposal_skipped_reason,
+        "proposal_skip_summary": proposal_skip_summary,
+        "expiring_offers_summary": expiring_offers_summary,
+    }
+
+
 @app.get("/commercial/analyses/{analysis_id}/match-runs")
 def get_commercial_match_runs(
     analysis_id: int,
@@ -2001,6 +2889,8 @@ def _match_offers_comparison_payload(
             "available_quantity": offer.available_quantity,
             "availability_status": offer.availability_status,
             "delivery_time_days": offer.delivery_time_days,
+            "delivery_time_day_type": getattr(offer, "delivery_time_day_type", None),
+            "delivery_start_event": getattr(offer, "delivery_start_event", None),
             "payment_terms": offer.payment_terms,
             "delivery_cost": offer.delivery_cost,
             "received_at": offer.received_at,
@@ -2012,6 +2902,7 @@ def _match_offers_comparison_payload(
             "supplier_name": supplier.name if supplier else None,
             "freshness_status": item.get("freshness_status"),
             "freshness_warning": item.get("freshness_warning"),
+            "is_expiring_soon": bool(item.get("is_expiring_soon", False)),
         }
 
         if include_totals:
@@ -2217,21 +3108,33 @@ def create_commercial_proposal_endpoint(
     if selection_mode not in {"manual", "automatic"}:
         raise HTTPException(status_code=422, detail="selection_mode должен быть manual или automatic")
 
-    match_selections = payload.get("match_selections", {})
-    if not isinstance(match_selections, dict):
+    raw_match_selections = payload.get("match_selections", {})
+    if raw_match_selections is None:
+        raw_match_selections = {}
+    if not isinstance(raw_match_selections, dict):
         raise HTTPException(
             status_code=422,
             detail="match_selections должен быть JSON-объектом",
         )
 
-    if selection_mode == "automatic" and match_selections:
+    if selection_mode == "automatic" and raw_match_selections:
         raise HTTPException(status_code=422, detail="В автоматическом режиме match_selections должен быть пустым")
 
-    for requirement_id, match_id in match_selections.items():
+    match_selections: dict[str, int] = {}
+    for requirement_id, match_id in raw_match_selections.items():
+        valid_req_id = False
+        normalized_req_id = ""
+        if isinstance(requirement_id, str):
+            trimmed = requirement_id.strip()
+            if trimmed.isdigit() and int(trimmed) > 0:
+                valid_req_id = True
+                normalized_req_id = str(int(trimmed))
+        elif not isinstance(requirement_id, bool) and isinstance(requirement_id, int) and requirement_id > 0:
+            valid_req_id = True
+            normalized_req_id = str(requirement_id)
+
         if (
-            not isinstance(requirement_id, str)
-            or not requirement_id.isdigit()
-            or int(requirement_id) <= 0
+            not valid_req_id
             or isinstance(match_id, bool)
             or not isinstance(match_id, int)
             or match_id <= 0
@@ -2243,6 +3146,7 @@ def create_commercial_proposal_endpoint(
                     "требований и целочисленные ID сопоставлений"
                 ),
             )
+        match_selections[normalized_req_id] = match_id
 
     try:
         proposal = create_commercial_proposal_version(
@@ -2402,6 +3306,59 @@ def export_commercial_proposal_spreadsheet(
         filename=f"commercial_proposal_{proposal.id}_v{proposal.version}.xlsx",
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+
+@app.get("/commercial/products/{product_id}/offers-freshness")
+def get_product_offers_freshness(
+    product_id: int,
+    expiring_within_days: int = 7,
+    db: Session = Depends(get_db),
+):
+    """Возвращает сводку актуальности и сроков действия предложений по конкретному товару."""
+
+    from app.commercial.service import get_product_offers_freshness_summary
+
+    try:
+        summary = get_product_offers_freshness_summary(
+            db=db,
+            product_id=product_id,
+            expiring_within_days=expiring_within_days,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        status = 404 if "не найден" in msg else 422
+        raise HTTPException(status_code=status, detail=msg)
+
+    def _serialize_offer(offer):
+        return {
+            "id": offer.id,
+            "product_id": offer.product_id,
+            "supplier_id": offer.supplier_id,
+            "unit": offer.unit,
+            "price_per_unit": float(offer.price_per_unit) if offer.price_per_unit is not None else None,
+            "stock_quantity": float(offer.stock_quantity) if offer.stock_quantity is not None else None,
+            "verification_status": offer.verification_status,
+            "valid_until": offer.valid_until.isoformat() if offer.valid_until is not None else None,
+        }
+
+    return {
+        "product_id": summary["product_id"],
+        "expiring_within_days": summary["expiring_within_days"],
+        "total_active_offers": summary["total_active_offers"],
+        "expired_count": summary["expired_count"],
+        "expiring_soon_count": summary["expiring_soon_count"],
+        "valid_count": summary["valid_count"],
+        "no_expiry_count": summary["no_expiry_count"],
+        "expiring_soon_offer_ids": summary["expiring_soon_offer_ids"],
+        "expired_offer_ids": summary["expired_offer_ids"],
+        "nearest_expiration_at": (
+            summary["nearest_expiration_at"].isoformat()
+            if summary.get("nearest_expiration_at") is not None
+            else None
+        ),
+        "expired_offers": [_serialize_offer(o) for o in summary["expired_offers"]],
+        "expiring_soon_offers": [_serialize_offer(o) for o in summary["expiring_soon_offers"]],
+    }
+
 
 @app.get("/commercial/products/{product_id}/suppliers/{supplier_id}/price-history")
 def get_supplier_product_price_history(
@@ -2624,6 +3581,107 @@ def create_manual_commercial_offer(payload: dict, db=Depends(get_db)):
         "valid_until": offer.valid_until,
         "source_type": offer.source_type,
         "verification_status": offer.verification_status,
+    }
+
+
+@app.post("/commercial/imports/{import_id}/offers/verify")
+def verify_import_offers_bulk(
+    import_id: int,
+    payload: dict,
+    db: Session = Depends(get_db),
+):
+    """Массово подтверждает или отклоняет предложения поставщика по итогам импорта."""
+
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=422,
+            detail="Тело запроса должно быть JSON-объектом",
+        )
+
+    allowed_fields = {
+        "verification_status",
+        "verified_by",
+        "notes",
+        "only_unverified",
+        "offer_ids",
+    }
+    unknown_fields = set(payload) - allowed_fields
+    if unknown_fields:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Неизвестные поля: {', '.join(sorted(unknown_fields))}",
+        )
+
+    verification_status = payload.get("verification_status")
+    if not isinstance(verification_status, str) or verification_status not in {"Подтверждено", "Отклонено"}:
+        raise HTTPException(
+            status_code=422,
+            detail="verification_status должен быть 'Подтверждено' или 'Отклонено'",
+        )
+
+    for field in ("verified_by", "notes"):
+        value = payload.get(field)
+        if value is not None and not isinstance(value, str):
+            raise HTTPException(
+                status_code=422,
+                detail=f"{field} должен быть строкой",
+            )
+
+    only_unverified = payload.get("only_unverified", True)
+    if not isinstance(only_unverified, bool):
+        raise HTTPException(
+            status_code=422,
+            detail="only_unverified должен быть булевым значением",
+        )
+
+    offer_ids = payload.get("offer_ids")
+    if offer_ids is not None:
+        if (
+            not isinstance(offer_ids, list)
+            or not offer_ids
+            or any(isinstance(x, bool) or not isinstance(x, int) or x <= 0 for x in offer_ids)
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="offer_ids должен быть непустым списком положительных целых чисел",
+            )
+
+    if db.get(PriceListImportDB, import_id) is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Импорт не найден",
+        )
+
+    query = db.query(SupplierOfferDB).filter(SupplierOfferDB.import_id == import_id)
+    if offer_ids is not None:
+        query = query.filter(SupplierOfferDB.id.in_(offer_ids))
+    if only_unverified:
+        query = query.filter(SupplierOfferDB.verification_status == "Не проверено")
+
+    offers = query.order_by(SupplierOfferDB.id.asc()).all()
+
+    verified_items = []
+    for offer in offers:
+        verification = verify_supplier_offer(
+            db=db,
+            offer_id=offer.id,
+            verification_status=verification_status,
+            verified_by=payload.get("verified_by"),
+            notes=payload.get("notes"),
+        )
+        verified_items.append({
+            "verification_id": verification.id,
+            "offer_id": verification.offer_id,
+            "product_id": offer.product_id,
+            "verification_status": verification.verification_status,
+            "verified_at": verification.verified_at,
+        })
+
+    return {
+        "import_id": import_id,
+        "verification_status": verification_status,
+        "verified_count": len(verified_items),
+        "verifications": verified_items,
     }
 
 

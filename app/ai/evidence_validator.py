@@ -6,6 +6,8 @@ def normalize_text(text: str) -> str:
     Нормализует пробелы и переносы строк,
     не изменяя содержание текста.
     """
+    if not isinstance(text, str):
+        return ""
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -25,7 +27,7 @@ def validate_quotes(quotes: list[str], document_text: str) -> dict:
     accepted = []
     rejected = []
 
-    for quote in quotes:
+    for quote in quotes or []:
         if not isinstance(quote, str) or not quote.strip():
             rejected.append(quote)
             continue

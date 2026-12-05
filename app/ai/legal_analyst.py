@@ -5,7 +5,7 @@ from pydantic import ValidationError
 
 from app.ai.gemini import generate_text
 from app.ai.legal_models import LegalAnalysis
-from app.database import SessionLocal
+from app.database import LegalActDB, LegalVersionDB, SessionLocal
 from app.legal_knowledge.service import (
     get_legal_provision,
     search_legal_provisions,
@@ -22,6 +22,104 @@ LEGAL_VERSION_IDS = {
 LEGAL_VERSION_VERIFIED = {
     "44-ФЗ": True,
 }
+
+LAW_ACT_HINTS = {
+    "44-ФЗ": ("44-фз", "44 фз", "о контрактной системе"),
+    "223-ФЗ": ("223-фз", "223 фз", "о закупках товаров, работ, услуг отдельными видами юридических лиц"),
+}
+
+
+def _strip_markdown_fences(raw_text: str) -> str:
+    """Снимает внешние markdown-ограждения блока кода с ответа модели."""
+    text = str(raw_text or "").strip()
+    fence_match = re.match(
+        r"^```(?:json)?[ \t]*\r?\n(.*?)\r?\n```[ \t]*$",
+        text,
+        re.DOTALL | re.IGNORECASE,
+    )
+    if fence_match:
+        return fence_match.group(1).strip()
+
+    if text.lower().startswith("```json"):
+        text = text[7:].lstrip("\r\n")
+    elif text.startswith("```"):
+        text = text[3:].lstrip("\r\n")
+
+    if text.endswith("```"):
+        text = text[:-3].rstrip("\r\n")
+
+    return text.strip()
+
+
+def _trim_article_text(text_val: str, max_chars: int) -> str:
+    """Обрезает длинный текст статьи по границе строки/пробела без разрыва слов."""
+    if len(text_val) <= max_chars:
+        return text_val
+    marker = "\n... [текст статьи сокращён для контекста]"
+    budget = max(500, max_chars - len(marker))
+    cut = text_val[:budget]
+    nl_pos = cut.rfind("\n")
+    if nl_pos >= int(budget * 0.75):
+        cut = cut[:nl_pos]
+    else:
+        sp_pos = cut.rfind(" ")
+        if sp_pos >= int(budget * 0.8):
+            cut = cut[:sp_pos]
+    return cut.rstrip() + marker
+
+
+def resolve_legal_version_id(
+    procurement_law: str,
+    db=None,
+    version_cache: dict | None = None,
+) -> str | None:
+    """Определяет version_id по закону: сначала из БД, затем из словаря."""
+
+    if procurement_law not in ("44-ФЗ", "223-ФЗ"):
+        return LEGAL_VERSION_IDS.get(procurement_law)
+
+    if version_cache is not None and procurement_law in version_cache:
+        return version_cache[procurement_law]
+
+    owns_session = db is None
+    session = db or SessionLocal()
+    try:
+        hints = LAW_ACT_HINTS.get(procurement_law, ())
+        versions = (
+            session.query(LegalVersionDB)
+            .join(LegalActDB, LegalVersionDB.act_id == LegalActDB.act_id)
+            .order_by(
+                LegalVersionDB.effective_from.desc().nullslast(),
+                LegalVersionDB.retrieved_at.desc().nullslast(),
+            )
+            .all()
+        )
+        for ver in versions:
+            act = session.query(LegalActDB).filter(LegalActDB.act_id == ver.act_id).first()
+            haystack = " ".join(
+                str(x or "")
+                for x in (
+                    ver.version_id,
+                    ver.act_id,
+                    getattr(act, "act_number", ""),
+                    getattr(act, "title", ""),
+                )
+            ).lower()
+            if any(h in haystack for h in hints):
+                resolved = ver.version_id
+                if version_cache is not None:
+                    version_cache[procurement_law] = resolved
+                return resolved
+    except Exception:
+        pass
+    finally:
+        if owns_session:
+            session.close()
+
+    fallback = LEGAL_VERSION_IDS.get(procurement_law)
+    if version_cache is not None:
+        version_cache[procurement_law] = fallback
+    return fallback
 
 
 def detect_procurement_law(document_text: str) -> str:
@@ -229,7 +327,7 @@ def validate_legal_basis(
     if not article_number:
         return "Требует проверки"
 
-    version_id = LEGAL_VERSION_IDS.get(procurement_law)
+    version_id = resolve_legal_version_id(procurement_law, db=db)
 
     if not version_id:
         return "Требует проверки"
@@ -285,7 +383,7 @@ def extract_legal_basis_text(
     if not article_number:
         return "Не найдено"
 
-    version_id = LEGAL_VERSION_IDS.get(procurement_law)
+    version_id = resolve_legal_version_id(procurement_law, db=db)
 
     if not version_id:
         return "Не найдено"
@@ -591,17 +689,7 @@ async def check_legal_applicability(result: dict) -> dict:
 
     try:
         response = await generate_text(prompt, json_mode=True)
-        response = response.strip()
-
-        if response.startswith("```json"):
-            response = response[7:]
-        elif response.startswith("```"):
-            response = response[3:]
-
-        if response.endswith("```"):
-            response = response[:-3]
-
-        parsed = json.loads(response.strip())
+        parsed = json.loads(_strip_markdown_fences(response))
 
         if not isinstance(parsed, dict):
             raise ValueError("Ответ Gemini должен быть JSON-объектом.")
@@ -939,39 +1027,61 @@ def apply_deterministic_checks(
 def find_relevant_legal_articles(
     document_text: str,
     procurement_law: str,
+    max_articles: int = 18,
+    max_chars_per_article: int = 6500,
 ) -> list[dict]:
-    version_id = LEGAL_VERSION_IDS.get(procurement_law)
-
-    if not version_id:
-        return []
-
-    search_phrases = [
-        "обеспечение исполнения контракта",
-        "срок поставки",
-        "приемка товара",
-        "ответственность поставщика",
-        "изменение условий контракта",
-        "расторжение контракта",
-        "односторонний отказ",
-    ]
-
-    found_articles = {}
     db = SessionLocal()
-
     try:
-        for phrase in search_phrases:
-            if phrase.lower() not in document_text.lower():
+        version_id = resolve_legal_version_id(procurement_law, db=db)
+
+        if not version_id:
+            return []
+
+        search_specs = [
+            ("обеспечение исполнения контракта", r"обеспечени\w*\s+исполнен\w*\s+контракт\w*"),
+            ("обеспечение заявки", r"обеспечени\w*\s+заявк\w*"),
+            ("срок поставки", r"срок\w*\s+поставк\w*"),
+            ("срок оплаты", r"срок\w*\s+(?:оплат\w*|расчет\w*|расчёт\w*)"),
+            ("приёмка товара", r"при[её]мк\w*\s+товар\w*"),
+            ("ответственность поставщика", r"ответственност\w*\s+поставщик\w*"),
+            ("неустойка", r"неустойк\w*"),
+            ("штраф", r"штраф\w*"),
+            ("пени", r"пен[ияею]\w*"),
+            ("изменение условий контракта", r"изменен\w*\s+услови\w*\s+контракт\w*"),
+            ("расторжение контракта", r"расторжен\w*\s+контракт\w*"),
+            ("односторонний отказ", r"односторонн\w*\s+отказ\w*"),
+            ("аванс", r"аванс\w*"),
+            ("гарантийные обязательства", r"гарантийн\w*\s+обязательств\w*"),
+            ("реестр недобросовестных поставщиков", r"реестр\w*\s+недобросовестн\w*\s+поставщик\w*"),
+            ("антидемпинговые меры", r"антидемпинг\w*"),
+            ("национальный режим", r"национальн\w*\s+режим\w*"),
+        ]
+
+        doc_lower = document_text.lower()
+        found_articles = {}
+
+        for query_phrase, pattern in search_specs:
+            if len(found_articles) >= max_articles:
+                break
+            if not re.search(pattern, doc_lower, re.IGNORECASE):
                 continue
 
             results = search_legal_provisions(
                 db=db,
                 version_id=version_id,
-                search_text=phrase,
-                limit=5,
+                search_text=query_phrase,
+                limit=3,
             )
 
             for article in results:
-                found_articles[article["article_number"]] = article
+                art_num = article["article_number"]
+                if art_num not in found_articles:
+                    trimmed = dict(article)
+                    text_val = str(trimmed.get("text") or "")
+                    trimmed["text"] = _trim_article_text(text_val, max_chars_per_article)
+                    found_articles[art_num] = trimmed
+                    if len(found_articles) >= max_articles:
+                        break
     finally:
         db.close()
 
@@ -1207,18 +1317,10 @@ recommendation.
 """
 
     result = await generate_text(prompt, json_mode=True)
-    result = result.strip()
-
-    if result.startswith("```json"):
-        result = result[7:]
-    elif result.startswith("```"):
-        result = result[3:]
-
-    if result.endswith("```"):
-        result = result[:-3]
+    result = _strip_markdown_fences(result)
 
     try:
-        parsed_result = json.loads(result.strip())
+        parsed_result = json.loads(result)
     except json.JSONDecodeError as error:
         lines = result.splitlines()
         start = max(0, error.lineno - 4)

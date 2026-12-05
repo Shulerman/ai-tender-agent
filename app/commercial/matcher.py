@@ -207,6 +207,8 @@ def _compare_values(required, actual, operator=None):
 
     return expected_value.strip().casefold() == actual_value.strip().casefold()
 
+    return expected_value.strip().casefold() == actual_value.strip().casefold()
+
 
 def compare_product_to_requirement(requirement_attributes, product_attributes):
     """
@@ -324,9 +326,17 @@ def compare_product_to_requirement(requirement_attributes, product_attributes):
         else None
     )
 
+    is_candidate = status in ("Полное соответствие", "Потенциальный аналог")
+
     return {
+        "is_candidate": is_candidate,
         "match_status": status,
         "match_score": score,
+        "summary_counts": {
+            "confirmed": confirmed_count,
+            "missing": len(missing),
+            "discrepancies": len(discrepancies),
+        },
         "confirmed_characteristics": confirmed,
         "missing_characteristics": missing,
         "discrepancies": discrepancies,

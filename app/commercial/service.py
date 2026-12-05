@@ -1227,6 +1227,132 @@ def run_commercial_matcher(
 
         raise
 
+def get_supplier_offers_freshness_summary(
+    db: Session,
+    supplier_id: int,
+    expiring_within_days: int = 7,
+    product_id: int = None,
+):
+    """Возвращает сводку актуальности и сроков действия предложений поставщика."""
+
+    if not isinstance(expiring_within_days, int) or expiring_within_days < 0:
+        raise ValueError("expiring_within_days должен быть неотрицательным целым числом")
+
+    supplier = db.get(SupplierDB, supplier_id)
+    if supplier is None:
+        raise ValueError("Поставщик не найден")
+
+    query = db.query(SupplierOfferDB).filter(
+        SupplierOfferDB.supplier_id == supplier_id
+    )
+    if product_id is not None:
+        query = query.filter(SupplierOfferDB.product_id == product_id)
+
+    offers = query.order_by(SupplierOfferDB.id.asc()).all()
+    now = datetime.now()
+    horizon = now + timedelta(days=expiring_within_days)
+
+    expired_offers = []
+    expiring_soon_offers = []
+    valid_offers = []
+    no_expiry_offers = []
+
+    for offer in offers:
+        if offer.verification_status == "Отклонено":
+            continue
+        if offer.valid_until is None:
+            no_expiry_offers.append(offer)
+        elif offer.valid_until < now:
+            expired_offers.append(offer)
+        elif offer.valid_until <= horizon:
+            expiring_soon_offers.append(offer)
+        else:
+            valid_offers.append(offer)
+
+    return {
+        "supplier_id": supplier_id,
+        "product_id": product_id,
+        "expiring_within_days": expiring_within_days,
+        "total_active_offers": (
+            len(expired_offers)
+            + len(expiring_soon_offers)
+            + len(valid_offers)
+            + len(no_expiry_offers)
+        ),
+        "expired_count": len(expired_offers),
+        "expiring_soon_count": len(expiring_soon_offers),
+        "valid_count": len(valid_offers),
+        "no_expiry_count": len(no_expiry_offers),
+        "expired_offers": expired_offers,
+        "expiring_soon_offers": expiring_soon_offers,
+        "expiring_soon_offer_ids": [o.id for o in expiring_soon_offers],
+        "expired_offer_ids": [o.id for o in expired_offers],
+        "nearest_expiration_at": min(
+            (o.valid_until for o in (expiring_soon_offers + valid_offers) if o.valid_until is not None),
+            default=None,
+        ),
+    }
+
+
+def get_product_offers_freshness_summary(
+    db: Session,
+    product_id: int,
+    expiring_within_days: int = 7,
+):
+    """Возвращает сводку актуальности и сроков действия предложений по конкретному товару."""
+
+    if not isinstance(expiring_within_days, int) or expiring_within_days < 0:
+        raise ValueError("expiring_within_days должен быть неотрицательным целым числом")
+
+    product = db.get(ProductDB, product_id)
+    if product is None:
+        raise ValueError("Товар не найден")
+
+    offers = get_all_supplier_offers(db=db, product_id=product_id)
+    now = datetime.now()
+    horizon = now + timedelta(days=expiring_within_days)
+
+    expired_offers = []
+    expiring_soon_offers = []
+    valid_offers = []
+    no_expiry_offers = []
+
+    for offer in offers:
+        if offer.verification_status == "Отклонено":
+            continue
+        if offer.valid_until is None:
+            no_expiry_offers.append(offer)
+        elif offer.valid_until < now:
+            expired_offers.append(offer)
+        elif offer.valid_until <= horizon:
+            expiring_soon_offers.append(offer)
+        else:
+            valid_offers.append(offer)
+
+    return {
+        "product_id": product_id,
+        "expiring_within_days": expiring_within_days,
+        "total_active_offers": (
+            len(expired_offers)
+            + len(expiring_soon_offers)
+            + len(valid_offers)
+            + len(no_expiry_offers)
+        ),
+        "expired_count": len(expired_offers),
+        "expiring_soon_count": len(expiring_soon_offers),
+        "valid_count": len(valid_offers),
+        "no_expiry_count": len(no_expiry_offers),
+        "expired_offers": expired_offers,
+        "expiring_soon_offers": expiring_soon_offers,
+        "expiring_soon_offer_ids": [o.id for o in expiring_soon_offers],
+        "expired_offer_ids": [o.id for o in expired_offers],
+        "nearest_expiration_at": min(
+            (o.valid_until for o in (expiring_soon_offers + valid_offers) if o.valid_until is not None),
+            default=None,
+        ),
+    }
+
+
 def compare_supplier_offers(
     db: Session,
     product_id: int,
@@ -1262,6 +1388,20 @@ def compare_supplier_offers(
         product_id=product_id,
     )
 
+    supplier_ids = {
+        offer.supplier_id
+        for offer in offers
+        if getattr(offer, "supplier_id", None) is not None
+    }
+    suppliers_by_id = {}
+    if supplier_ids:
+        suppliers = (
+            db.query(SupplierDB)
+            .filter(SupplierDB.id.in_(supplier_ids))
+            .all()
+        )
+        suppliers_by_id = {s.id: s for s in suppliers}
+
     for offer in offers:
         if offer.verification_status == "Отклонено":
             continue
@@ -1282,8 +1422,15 @@ def compare_supplier_offers(
             if is_expired
             else None
         )
+        is_expiring_soon = (
+            not is_expired
+            and offer.valid_until is not None
+            and offer.valid_until <= (datetime.now() + timedelta(days=7))
+        )
 
-        supplier = db.get(SupplierDB, offer.supplier_id)
+        supplier = suppliers_by_id.get(offer.supplier_id)
+        if supplier is None and offer.supplier_id is not None:
+            supplier = db.get(SupplierDB, offer.supplier_id)
 
         def add_unranked(reason):
             target = expired_unranked_offers if is_expired else unranked_offers
@@ -1293,6 +1440,7 @@ def compare_supplier_offers(
                 "reason": reason,
                 "freshness_status": freshness_status,
                 "freshness_warning": freshness_warning,
+                "is_expiring_soon": is_expiring_soon,
             })
 
         if str(offer.currency or "").strip().upper() != "RUB":
@@ -1364,10 +1512,18 @@ def compare_supplier_offers(
             "available_quantity": available_target,
             "freshness_status": freshness_status,
             "freshness_warning": freshness_warning,
+                "is_expiring_soon": is_expiring_soon,
         })
 
-    ranked_offers.sort(key=lambda item: item["landed_total"])
-    expired_offers.sort(key=lambda item: item["landed_total"])
+    def _offer_sort_key(item):
+        days = item["offer"].delivery_time_days
+        normalized_days = days if isinstance(days, int) and days >= 0 else 10**9
+        offer_id = getattr(item["offer"], "id", None)
+        normalized_id = offer_id if isinstance(offer_id, int) else 10**9
+        return (item["landed_total"], normalized_days, normalized_id)
+
+    ranked_offers.sort(key=_offer_sort_key)
+    expired_offers.sort(key=_offer_sort_key)
 
     return {
         "ranked_offers": ranked_offers,
@@ -1484,6 +1640,23 @@ def create_commercial_proposal_version(
         try:
             return json.loads(value)
         except (TypeError, ValueError):
+            expiring_proposal_items = [
+                {
+                    "position": item.get("position"),
+                    "requirement_id": item.get("tender_requirement_id"),
+                    "product_id": item.get("product_id"),
+                    "offer_id": item.get("supplier_offer_id"),
+                    "supplier_id": item.get("supplier_id"),
+                    "valid_until": ((item.get("source_references") or {}).get("delivery") or {}).get("offer_valid_until"),
+                }
+                for item in prepared_items
+                if (((item.get("source_references") or {}).get("delivery") or {}).get("is_expiring_soon"))
+            ]
+            expiring_offers_summary = {
+                "has_expiring_soon": bool(expiring_proposal_items),
+                "total_expiring_soon": len(expiring_proposal_items),
+                "items": expiring_proposal_items,
+            }
             return {"raw": value}
 
     analysis_result = tender_analysis.result_json or {}
@@ -1567,6 +1740,7 @@ def create_commercial_proposal_version(
             position_issues.append({
                 "code": "MATCH_NOT_SELECTED",
                 "message": "Для требования не выбран товар из результатов сопоставления",
+                "expiring_offers_summary": expiring_offers_summary,
             })
         else:
             match = (
@@ -1705,8 +1879,14 @@ def create_commercial_proposal_version(
                         candidate_line_total = landed_total.quantize(
                             Decimal("0.01"), rounding=ROUND_HALF_UP
                         )
+                        delivery_days_sort = (
+                            candidate_offer.delivery_time_days
+                            if candidate_offer.delivery_time_days is not None and candidate_offer.delivery_time_days >= 0
+                            else 10**9
+                        )
                         eligible_offers.append((
                             landed_total,
+                            delivery_days_sort,
                             candidate_offer.id,
                             candidate_offer,
                             latest_offer_verification,
@@ -1718,11 +1898,12 @@ def create_commercial_proposal_version(
                     (
                         _,
                         _,
+                        _,
                         offer,
                         offer_verification,
                         automatic_unit_price,
                         automatic_line_total,
-                    ) = min(eligible_offers, key=lambda item: (item[0], item[1]))
+                    ) = min(eligible_offers, key=lambda item: (item[0], item[1], item[2]))
                     supplier = db.get(SupplierDB, offer.supplier_id)
                 else:
                     delivery_candidates = []
@@ -1816,10 +1997,7 @@ def create_commercial_proposal_version(
                     or offer_verification.verification_status != "Подтверждено"
                 ):
                     price_errors.append("Предложение поставщика не подтверждено")
-                if selection_mode == "automatic":
-                    if offer.valid_until is not None and offer.valid_until < now:
-                        price_errors.append("Срок действия предложения истёк")
-                elif offer.valid_until is not None and offer.valid_until < now:
+                if offer.valid_until is not None and offer.valid_until < now:
                     price_errors.append("Срок действия предложения истёк")
                 if offer_currency != "RUB" or (selection_mode == "manual" and str(match.currency or "").upper() != "RUB"):
                     price_errors.append("Для расчёта поддерживается только RUB")
@@ -1890,6 +2068,12 @@ def create_commercial_proposal_version(
             if position_issues:
                 all_ready = False
 
+            is_expiring_soon = bool(
+                offer is not None
+                and getattr(offer, "valid_until", None) is not None
+                and offer.valid_until >= now
+                and offer.valid_until <= now + timedelta(days=7)
+            )
             source_references = {
                 "tender_analysis_id": tender_analysis.id,
                 "document_id": requirement.document_id,
@@ -1898,6 +2082,8 @@ def create_commercial_proposal_version(
                 "match_evidence_references": decode_json_text(match.evidence_references),
                 "delivery": {
                     "tender_requirements": delivery_evaluation,
+                    "offer_valid_until": offer.valid_until.isoformat() if offer is not None and getattr(offer, "valid_until", None) is not None else None,
+                    "is_expiring_soon": is_expiring_soon,
                     "supplier": {
                         "delivery_time_days": offer.delivery_time_days if offer else None,
                         "delivery_time_day_type": offer.delivery_time_day_type if offer else "не указано",

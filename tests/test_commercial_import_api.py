@@ -48,25 +48,33 @@ def client(db):
     main_module.app.dependency_overrides.clear()
 
 
-def create_excel(article_number="API-001", product_name="Тестовый товар API", price=150):
+def create_excel(
+    article_number="API-001",
+    product_name="Тестовый товар API",
+    price=150,
+    delivery_time_days=None,
+    delivery_time_day_type=None,
+    delivery_start_event=None,
+):
     workbook = Workbook()
     worksheet = workbook.active
     worksheet.title = "Прайс"
 
-    worksheet.append([
-        "Артикул",
-        "Наименование",
-        "Цена",
-        "Валюта",
-        "Ед. изм.",
-    ])
-    worksheet.append([
-        article_number,
-        product_name,
-        price,
-        "RUB",
-        "шт.",
-    ])
+    headers = ["Артикул", "Наименование", "Цена", "Валюта", "Ед. изм."]
+    values = [article_number, product_name, price, "RUB", "шт."]
+
+    if any(value is not None for value in (
+        delivery_time_days, delivery_time_day_type, delivery_start_event
+    )):
+        headers.extend(["Срок поставки", "Тип дней", "Начало отсчёта"])
+        values.extend([
+            delivery_time_days,
+            delivery_time_day_type,
+            delivery_start_event,
+        ])
+
+    worksheet.append(headers)
+    worksheet.append(values)
 
     buffer = io.BytesIO()
     workbook.save(buffer)
@@ -301,16 +309,25 @@ def test_reimport_same_excel_preserves_offer_history(
         "price": 3,
         "currency": 4,
         "unit": 5,
+        "delivery_time_days": 6,
+        "delivery_time_day_type": 7,
+        "delivery_start_event": 8,
     }
     file_content = create_excel(
         article_number=unique_article,
         product_name=product_name,
         price=150,
+        delivery_time_days=5,
+        delivery_time_day_type="рабочие",
+        delivery_start_event="после получения заявки",
     )
     changed_file_content = create_excel(
         article_number=unique_article,
         product_name=product_name,
         price=175,
+        delivery_time_days=9,
+        delivery_time_day_type="календарные",
+        delivery_start_event="после внесения оплаты",
     )
     url = "/commercial/imports/excel"
 
@@ -336,6 +353,23 @@ def test_reimport_same_excel_preserves_offer_history(
         )
 
     first_response = upload(file_content)
+    assert first_response.status_code == 200
+    first_import_id = first_response.json()["result"]["import_id"]
+    first_offer = (
+        db.query(SupplierOfferDB)
+        .filter(SupplierOfferDB.import_id == first_import_id)
+        .one()
+    )
+    verification_response = client.post(
+        f"/commercial/offers/{first_offer.id}/verification",
+        json={
+            "verification_status": "Подтверждено",
+            "verified_by": "Тестовый пользователь",
+            "notes": "Подтверждена исходная цена",
+        },
+    )
+    assert verification_response.status_code == 200
+
     second_response = upload(file_content)
     third_response = upload(changed_file_content)
 
@@ -377,6 +411,28 @@ def test_reimport_same_excel_preserves_offer_history(
 
     assert len(offers) == 3
     assert [offer.price for offer in offers] == [150, 150, 175]
+    assert [offer.verification_status for offer in offers] == [
+        "Подтверждено",
+        "Не проверено",
+        "Не проверено",
+    ]
+    verification_history = (
+        db.query(SupplierOfferVerificationDB)
+        .filter(SupplierOfferVerificationDB.offer_id == offers[0].id)
+        .all()
+    )
+    assert len(verification_history) == 1
+    assert verification_history[0].verification_status == "Подтверждено"
+    assert verification_history[0].verified_by == "Тестовый пользователь"
+    assert [offer.delivery_time_days for offer in offers] == [5, 5, 9]
+    assert [offer.delivery_time_day_type for offer in offers] == [
+        "рабочие", "рабочие", "календарные",
+    ]
+    assert [offer.delivery_start_event for offer in offers] == [
+        "после получения заявки",
+        "после получения заявки",
+        "после внесения оплаты",
+    ]
 
 
 def create_unmatched_import(client, db, tmp_path, monkeypatch):
@@ -1976,6 +2032,35 @@ def test_supplier_product_mappings_list_api_missing_supplier(client):
     assert response.status_code == 404
     assert response.json()["detail"] == "Поставщик не найден"
 
+
+
+def test_product_duplicates_api_skips_name_matches_with_conflicting_technical_attributes(client, db):
+    token = uuid.uuid4().hex
+    manufacturer = ManufacturerDB(name=f"Производитель конфликтующих характеристик {token}")
+    db.add(manufacturer)
+    db.flush()
+
+    first = ProductDB(
+        name=f"Кабель силовой медный 3х2.5 {token}",
+        manufacturer_id=manufacturer.id,
+        unit="м",
+        technical_attributes={"material": "Медь", "voltage": {"value": 0.6, "unit": "кВ"}},
+    )
+    second = ProductDB(
+        name=f"Кабель силовой медный 3х2,5 {token}",
+        manufacturer_id=manufacturer.id,
+        unit="м",
+        technical_attributes={"material": "Алюминий", "voltage": {"value": 0.6, "unit": "кВ"}},
+    )
+    db.add_all([first, second])
+    db.commit()
+
+    response = client.get("/commercial/products/duplicates")
+    assert response.status_code == 200
+    assert not [
+        group for group in response.json()["groups"]
+        if group["type"] == "potential_name_match" and token in group["match_value"]
+    ]
 
 def test_product_duplicates_api_uses_technical_attributes_and_skips_reviewed_pairs(client, db):
     from app.commercial.models import ProductDuplicateReviewDB

@@ -444,6 +444,7 @@ def test_unknown_delivery_day_type_is_rejected():
     import pytest
     from app.commercial.excel_importer import _normalize_delivery_day_type
 
-    with pytest.raises(ValueError, match="Неизвестный тип дней"):
-        _normalize_delivery_day_type("условные дни")
+    for invalid in ("условные дни", "н/д", "-"):
+        with pytest.raises(ValueError, match="Неизвестный тип дней"):
+            _normalize_delivery_day_type(invalid)
 

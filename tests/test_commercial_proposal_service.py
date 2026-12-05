@@ -444,6 +444,55 @@ def test_manual_proposal_rejects_expired_supplier_offer(db):
     )
 
 
+def test_automatic_proposal_rejects_ambiguous_full_matches(db):
+    analysis, tender_analysis, requirement, product, offer, match = scenario(db)
+
+    second_product = ProductDB(
+        name="Second test product",
+        article_number=f"T-AMBIGUOUS-{uuid.uuid4().hex}",
+        manufacturer_id=product.manufacturer_id,
+        unit="шт.",
+        technical_attributes={"material": "steel"},
+    )
+    db.add(second_product)
+    db.flush()
+
+    second_match = CommercialMatchDB(
+        analysis_id=analysis.id,
+        tender_requirement_id=requirement.id,
+        product_id=second_product.id,
+        offer_id=None,
+        tender_requirement=requirement.requirement_text,
+        match_status="Полное соответствие",
+        match_score=100,
+        evidence_status="Подтверждено",
+        estimated_quantity=2,
+        estimated_unit_price=100,
+        estimated_total_price=200,
+        currency="RUB",
+    )
+    db.add(second_match)
+    db.flush()
+
+    db.add(CommercialMatchEvidenceVerificationDB(
+        commercial_match_id=second_match.id,
+        verification_status="Подтверждено",
+        verified_at=datetime.now(),
+        verified_by="tester",
+        basis="Проверено по документации",
+        evidence_reference="page-2",
+    ))
+    db.commit()
+
+    proposal = create_commercial_proposal_version(
+        db,
+        analysis.id,
+        tender_analysis.id,
+        selection_mode="automatic",
+    )
+
+    _assert_commercial_proposal_issue(proposal, "MATCH_AMBIGUOUS")
+
 def test_automatic_proposal_skips_potential_match(db):
     analysis, tender_analysis, requirement, product, offer, match = scenario(db)
     match.match_status = "Потенциальный аналог"

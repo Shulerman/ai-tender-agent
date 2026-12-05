@@ -17,6 +17,51 @@ def _money(value, currency="RUB"):
     return f"{value:,.2f} {currency}".replace(",", " ")
 
 
+def _format_offer_validity_detail(item):
+    """Форматирует срок действия предложения и пометку об истечении срока для экспорта КП."""
+    offer = getattr(item, "offer", None)
+    valid_until = getattr(offer, "valid_until", None) if offer is not None else None
+    refs = getattr(item, "source_references", None)
+    if isinstance(refs, str):
+        try:
+            import json
+            refs = json.loads(refs)
+        except Exception:
+            refs = {}
+    if not isinstance(refs, dict):
+        refs = {}
+    delivery_ref = refs.get("delivery") if isinstance(refs.get("delivery"), dict) else {}
+    expiring_soon = bool(delivery_ref.get("is_expiring_soon"))
+
+    if valid_until is None and delivery_ref.get("offer_valid_until"):
+        raw_dt = str(delivery_ref.get("offer_valid_until"))
+        try:
+            valid_until = datetime.datetime.fromisoformat(raw_dt)
+        except ValueError:
+            return f"{raw_dt} (истекает скоро)" if expiring_soon else raw_dt
+
+    if valid_until is None:
+        return "истекает скоро" if expiring_soon else "не указан"
+
+    if hasattr(valid_until, "strftime"):
+        formatted = valid_until.strftime("%d.%m.%Y")
+    else:
+        formatted = str(valid_until)
+    return f"до {formatted} (истекает скоро)" if expiring_soon else f"до {formatted}"
+
+
+def _format_delivery_days_detail(item):
+    days = item.delivery_time_days_snapshot
+    if days is None or days == "":
+        return None
+    offer = getattr(item, "offer", None)
+    day_type = getattr(offer, "delivery_time_day_type", None) if offer is not None else None
+    day_type_clean = str(day_type).strip() if day_type is not None else ""
+    if day_type_clean and day_type_clean.casefold() != "не указано":
+        return f"{_display(days)} ({day_type_clean})"
+    return _display(days)
+
+
 def _item_details(item):
     """Возвращает подтверждённые снимки характеристик и условий предложения."""
 
@@ -30,7 +75,7 @@ def _item_details(item):
         ("Единица предложения", item.offer_unit_snapshot),
         ("Доступное количество", item.available_quantity_snapshot),
         ("Статус наличия", item.availability_status_snapshot),
-        ("Срок поставки, дней", item.delivery_time_days_snapshot),
+        ("Срок поставки, дней", _format_delivery_days_detail(item)),
         ("Стоимость доставки", item.delivery_cost_snapshot),
         ("Условия оплаты", item.payment_terms_snapshot),
         ("Дата получения предложения", item.offer_received_at_snapshot),
@@ -97,9 +142,6 @@ def create_commercial_proposal_docx(proposal, tender, items):
         cells[1].text = _display(value)
 
     document.add_heading("Предлагаемые товары", level=1)
-    table = document.add_table(rows=1, cols=8)
-    table.style = "Table Grid"
-
     headers = [
         "№",
         "Наименование товара",
@@ -107,14 +149,24 @@ def create_commercial_proposal_docx(proposal, tender, items):
         "Производитель",
         "Поставщик",
         "Количество",
+        "Срок поставки",
+        "Срок действия оферты",
         "Цена за единицу",
         "Стоимость",
     ]
+    table = document.add_table(rows=1, cols=len(headers))
+    table.style = "Table Grid"
+
     for cell, value in zip(table.rows[0].cells, headers):
         cell.text = value
+        for paragraph in cell.paragraphs:
+            for run in paragraph.runs:
+                run.bold = True
 
     for item in items:
         cells = table.add_row().cells
+        delivery_text = _format_delivery_days_detail(item) or "—"
+        validity_text = _format_offer_validity_detail(item) or "—"
         values = [
             _display(item.position_number),
             _display(item.product_name_snapshot),
@@ -122,11 +174,13 @@ def create_commercial_proposal_docx(proposal, tender, items):
             _display(item.manufacturer_name_snapshot),
             _display(item.supplier_name_snapshot),
             f"{_display(item.quantity)} {_display(item.unit)}",
+            delivery_text,
+            validity_text,
             _money(item.unit_price, item.currency),
             _money(item.line_total, item.currency),
         ]
         for cell, value in zip(cells, values):
-            cell.text = value
+            cell.text = str(value)
 
     document.add_heading("Детализация и подтверждения", level=1)
     for item in items:
@@ -170,7 +224,7 @@ def create_commercial_proposal_xlsx(proposal, tender, items):
     sheet = workbook.active
     sheet.title = "Коммерческое предложение"
 
-    sheet.merge_cells("A1:K1")
+    sheet.merge_cells("A1:M1")
     sheet["A1"] = "КОММЕРЧЕСКОЕ ПРЕДЛОЖЕНИЕ"
     sheet["A1"].font = Font(name="Arial", size=16, bold=True)
     sheet["A1"].alignment = Alignment(horizontal="center")
@@ -186,8 +240,8 @@ def create_commercial_proposal_xlsx(proposal, tender, items):
 
     headers = [
         "№", "Требование", "Товар", "Артикул", "Производитель",
-        "Поставщик", "Количество", "Ед. изм.", "Цена за единицу",
-        "Стоимость", "Статус цены",
+        "Поставщик", "Количество", "Ед. изм.", "Срок поставки", "Срок действия оферты",
+        "Цена за единицу", "Стоимость", "Статус цены",
     ]
     header_row = sheet.max_row + 1
     sheet.append(headers)
@@ -207,17 +261,22 @@ def create_commercial_proposal_xlsx(proposal, tender, items):
             _display(item.supplier_name_snapshot),
             float(item.quantity) if item.quantity is not None else None,
             _display(item.unit),
+            _format_delivery_days_detail(item), _format_offer_validity_detail(item) or "—",
             float(item.unit_price) if item.unit_price is not None else None,
             float(item.line_total) if item.line_total is not None else None,
             _display(item.price_verification_status),
         ])
 
     sheet.append([])
-    sheet.append(["ИТОГО", None, None, None, None, None, None, None, None,
-                  float(proposal.total_amount) if proposal.total_amount is not None else None,
-                  proposal.currency])
-    sheet.cell(sheet.max_row, 1).font = Font(bold=True)
-    sheet.cell(sheet.max_row, 10).font = Font(bold=True)
+    sheet.append([
+        "ИТОГО", None, None, None, None, None, None, None, None, None, None,
+        float(proposal.total_amount) if proposal.total_amount is not None else None,
+        proposal.currency,
+    ])
+    total_row_idx = sheet.max_row
+    sheet.cell(total_row_idx, 1).font = Font(bold=True)
+    sheet.cell(total_row_idx, 12).font = Font(bold=True)
+    sheet.cell(total_row_idx, 12).number_format = '#,##0.00'
 
     for row in sheet.iter_rows(min_row=1):
         for cell in row:
@@ -225,13 +284,13 @@ def create_commercial_proposal_xlsx(proposal, tender, items):
                 vertical="top",
                 wrap_text=True,
             )
-    for row in range(header_row + 1, sheet.max_row):
-        sheet.cell(row, 9).number_format = '#,##0.00'
-        sheet.cell(row, 10).number_format = '#,##0.00'
+    for row in range(header_row + 1, total_row_idx):
+        sheet.cell(row, 11).number_format = '#,##0.00'
+        sheet.cell(row, 12).number_format = '#,##0.00'
     sheet.freeze_panes = f"A{header_row + 1}"
-    sheet.auto_filter.ref = f"A{header_row}:K{header_row + len(items)}"
+    sheet.auto_filter.ref = f"A{header_row}:M{header_row + len(items)}"
 
-    widths = [8, 38, 30, 18, 22, 24, 14, 12, 18, 18, 20]
+    widths = [8, 38, 30, 18, 22, 24, 14, 12, 20, 22, 18, 18, 18]
     for index, width in enumerate(widths, start=1):
         sheet.column_dimensions[get_column_letter(index)].width = width
 

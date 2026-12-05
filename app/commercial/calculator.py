@@ -1,4 +1,4 @@
-﻿from decimal import Decimal, InvalidOperation
+﻿from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 
 
 def _to_decimal(value, field_name):
@@ -164,12 +164,15 @@ def calculate_commercial_result(
             })
             continue
 
-        known_purchase_cost += item_total
+        rounded_item_total = item_total.quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        known_purchase_cost += rounded_item_total
 
         processed_items.append({
             "name": name,
             "status": "confirmed",
-            "total": item_total,
+            "total": rounded_item_total,
         })
 
     if contract_revenue is None:
@@ -192,6 +195,9 @@ def calculate_commercial_result(
         and additional_costs is not None
     )
 
+    known_purchase_cost = known_purchase_cost.quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
     total_purchase_cost = (
         known_purchase_cost if all_items_confirmed else None
     )
@@ -204,12 +210,12 @@ def calculate_commercial_result(
             contract_revenue
             - total_purchase_cost
             - additional_costs
-        )
+        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
         if contract_revenue > 0:
             gross_margin_percent = (
                 gross_profit / contract_revenue * Decimal("100")
-            )
+            ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
     return {
         "calculation_status": (

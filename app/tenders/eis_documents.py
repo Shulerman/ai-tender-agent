@@ -34,8 +34,13 @@ def documents_page_url(card_url: str) -> str:
     parsed = urlsplit(card_url)
     if not parsed.scheme or not parsed.netloc:
         raise ValueError("Некорректная ссылка на карточку закупки ЕИС")
-    path = re.sub(r"/common-info\.html$", "/documents.html", parsed.path)
-    if path == parsed.path:
+    path, count = re.subn(
+        r"/common-info\.html$",
+        "/documents.html",
+        parsed.path,
+        flags=re.IGNORECASE,
+    )
+    if count == 0:
         raise ValueError("Ссылка на карточку ЕИС не содержит common-info.html")
     return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
 

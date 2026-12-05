@@ -4,8 +4,43 @@ from pydantic import ValidationError
 
 from app.ai.gemini import generate_text
 from app.ai.evidence_validator import validate_quotes
-from app.ai.evidence_relevance_validator import validate_evidence_relevance
+from app.ai.evidence_relevance_validator import (
+    _strip_markdown_fences,
+    validate_evidence_relevance,
+)
 from app.ai.technical_models import TechnicalAnalysis
+
+
+def _validate_evidence_items(
+    evidence_items: list,
+    document_text: str,
+) -> None:
+    """Проверяет наличие цитат для списка записей evidence."""
+
+    for evidence in evidence_items or []:
+        quote = getattr(evidence, "quote", "")
+        if not isinstance(quote, str) or not quote.strip():
+            evidence.relevance_status = "Цитата не найдена"
+            evidence.relevance_explanation = (
+                "Указанная цитата отсутствует "
+                "в исходном тексте документа."
+            )
+            continue
+
+        quote_result = validate_quotes([quote], document_text)
+        if quote_result["accepted"]:
+            evidence.relevance_status = "Ожидает проверки"
+            evidence.relevance_explanation = (
+                "Цитата найдена в документе. "
+                "Соответствие цитаты утверждению "
+                "ещё не проверено."
+            )
+        else:
+            evidence.relevance_status = "Цитата не найдена"
+            evidence.relevance_explanation = (
+                "Указанная цитата отсутствует "
+                "в исходном тексте документа."
+            )
 
 
 def validate_analysis_evidence(
@@ -45,47 +80,11 @@ def validate_analysis_evidence(
             else:
                 item.evidence_status = "Подтверждено"
 
-            for evidence in item.evidence:
-                quote_result = validate_quotes(
-                    [evidence.quote],
-                    document_text,
-                )
+            _validate_evidence_items(item.evidence, document_text)
 
-                if quote_result["accepted"]:
-                    evidence.relevance_status = "Ожидает проверки"
-                    evidence.relevance_explanation = (
-                        "Цитата найдена в документе. "
-                        "Соответствие цитаты утверждению "
-                        "ещё не проверено."
-                    )
-                else:
-                    evidence.relevance_status = "Цитата не найдена"
-                    evidence.relevance_explanation = (
-                        "Указанная цитата отсутствует "
-                        "в исходном тексте документа."
-                    )
-
-            if item in analysis.products:
-                for attribute in item.attributes:
-                    for evidence in attribute.evidence:
-                        quote_result = validate_quotes(
-                            [evidence.quote],
-                            document_text,
-                        )
-
-                        if quote_result["accepted"]:
-                            evidence.relevance_status = "Ожидает проверки"
-                            evidence.relevance_explanation = (
-                                "Цитата найдена в документе. "
-                                "Соответствие цитаты утверждению "
-                                "ещё не проверено."
-                            )
-                        else:
-                            evidence.relevance_status = "Цитата не найдена"
-                            evidence.relevance_explanation = (
-                                "Указанная цитата отсутствует "
-                                "в исходном тексте документа."
-                            )
+    for product in analysis.products:
+        for attribute in product.attributes:
+            _validate_evidence_items(attribute.evidence, document_text)
 
 
 async def analyze_technical_requirements(document_text: str) -> dict:
@@ -389,25 +388,27 @@ description как точное содержание условия, value ос�
 """
 
     raw_result = await generate_text(prompt, json_mode=True)
-    result = raw_result.strip()
+    if not isinstance(raw_result, str):
+        raise RuntimeError("Gemini вернул ответ нестрокового типа")
 
-    if result.startswith("```json"):
-        result = result[7:]
-    elif result.startswith("```"):
-        result = result[3:]
-
-    if result.endswith("```"):
-        result = result[:-3]
-
-    result = result.strip()
+    result = _strip_markdown_fences(raw_result)
 
     try:
         parsed_result = json.loads(result)
     except json.JSONDecodeError as error:
+        lines = result.splitlines()
+        start = max(0, error.lineno - 4)
+        end = min(len(lines), error.lineno + 3)
+        context = "\n".join(
+            f"{index + 1}: {lines[index]}"
+            for index in range(start, end)
+        )
+
         raise RuntimeError(
             "Gemini вернул некорректный JSON: "
             f"{error.msg} (строка {error.lineno}, "
-            f"позиция {error.colno}, длина ответа: {len(raw_result)} символов)"
+            f"позиция {error.colno}, длина ответа: {len(raw_result)} символов)\n"
+            f"Фрагмент ответа около ошибки:\n{context}"
         ) from error
 
     try:
