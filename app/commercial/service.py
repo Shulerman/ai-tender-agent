@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
@@ -2728,3 +2730,40 @@ def build_lot_executive_report(
         "lines_count": len(rows),
         "suppliers_count": len(suppliers),
     }
+
+
+def format_lot_quote_rows_csv(
+    items: list[dict],
+    margin_percent: str = "15",
+    delimiter: str = ";",
+) -> str:
+    """Формирует CSV-строку со сводкой позиций лота по лучшим ценам и марже."""
+    rows = build_lot_quote_rows(items=items, margin_percent=margin_percent)
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=delimiter, lineterminator="\n")
+    writer.writerow([
+        "line_id",
+        "name",
+        "quantity",
+        "supplier",
+        "unit_cost",
+        "cost_total",
+        "quote_total",
+        "margin_amount",
+        "savings_vs_max",
+        "missing_offer",
+    ])
+    for r in rows:
+        writer.writerow([
+            r["line_id"] if r["line_id"] is not None else "",
+            r["name"],
+            str(r["quantity"]),
+            r["supplier"] if r["supplier"] is not None else "",
+            str(r["unit_cost"]) if r["unit_cost"] is not None else "",
+            str(r["cost_total"]),
+            str(r["quote_total"]),
+            str(r["margin_amount"]),
+            str(r["savings_vs_max"]),
+            "1" if r["missing_offer"] else "0",
+        ])
+    return buf.getvalue()

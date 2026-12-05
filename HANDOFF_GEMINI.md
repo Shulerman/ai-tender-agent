@@ -165,3 +165,8 @@
 ## Update (2026-12-05) - lot executive report
 - Added `build_lot_executive_report` in `app/commercial/service.py` aggregating readiness, savings, supplier grouping, and flat quote rows.
 - Added unit tests in `tests/test_lot_executive_report.py`.
+
+
+## Update (2026-12-05) - lot quote summary CSV export
+- Added `format_lot_quote_rows_csv` in `app/commercial/service.py` to export lot quote summary rows as delimited CSV.
+- Added unit tests in `tests/test_lot_quote_csv.py`.
