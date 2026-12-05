@@ -2794,3 +2794,59 @@ def build_lot_benefit_summary(
         "margin_amount": margin_amount,
         "net_benefit": net_benefit,
     }
+
+
+from app.commercial.calculator import check_lot_budget_limit  # noqa: F401
+
+
+def build_proposal_benefit_summary(
+    db: Session,
+    proposal_id: int,
+    margin_percent: str = "15",
+    budget_limit: Decimal | int | float | str | None = None,
+) -> dict:
+    """Собирает позиции КП из БД и возвращает сводку лота, чистую выгоду и проверку бюджета."""
+    proposal = db.get(CommercialProposalDB, proposal_id)
+    if proposal is None:
+        raise ValueError(f"CommercialProposal {proposal_id} not found")
+
+    db_items = (
+        db.query(CommercialProposalItemDB)
+        .filter(CommercialProposalItemDB.proposal_id == proposal_id)
+        .order_by(CommercialProposalItemDB.position_number.asc(), CommercialProposalItemDB.id.asc())
+        .all()
+    )
+
+    lot_items: list[dict] = []
+    for row in db_items:
+        qty = row.quantity if row.quantity is not None else Decimal("0")
+        unit_price = row.offer_price_snapshot if row.offer_price_snapshot is not None else row.unit_price
+        offers = []
+        if unit_price is not None:
+            offers.append(
+                {
+                    "supplier": row.supplier_name_snapshot or "Supplier",
+                    "unit_price": str(unit_price),
+                }
+            )
+        lot_items.append(
+            {
+                "line_id": str(row.position_number or row.id),
+                "name": row.product_name_snapshot or row.requirement_text_snapshot or f"Item {row.id}",
+                "quantity": str(qty),
+                "offers": offers,
+            }
+        )
+
+    summary = build_lot_benefit_summary(items=lot_items, margin_percent=margin_percent)
+    budget_check = None
+    if budget_limit is not None:
+        total_for_check = summary.get("readiness", {}).get("quote_summary", {}).get("quote_total", Decimal("0.00"))
+        budget_check = check_lot_budget_limit(total_amount=total_for_check, budget_limit=budget_limit)
+
+    return {
+        "proposal_id": proposal.id,
+        "version": proposal.version,
+        "benefit_summary": summary,
+        "budget_check": budget_check,
+    }

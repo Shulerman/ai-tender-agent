@@ -243,3 +243,21 @@ def calculate_lot_net_benefit(
     savings = _to_decimal(savings_amount, "savings_amount")
     margin = _to_decimal(margin_amount, "margin_amount")
     return (savings + margin).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def check_lot_budget_limit(
+    total_amount: Decimal | int | float | str,
+    budget_limit: Decimal | int | float | str,
+) -> dict:
+    """Сравнивает итоговую сумму лота с лимитом бюджета/НМЦК и возвращает статус и разницу."""
+    amount = _to_decimal(total_amount, "total_amount").quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    limit = _to_decimal(budget_limit, "budget_limit").quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    delta = (limit - amount).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    within_budget = amount <= limit
+    return {
+        "total_amount": amount,
+        "budget_limit": limit,
+        "remaining_budget": delta,
+        "overrun_amount": (-delta).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if not within_budget else Decimal("0.00"),
+        "within_budget": within_budget,
+    }

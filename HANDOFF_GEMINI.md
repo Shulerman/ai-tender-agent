@@ -184,3 +184,8 @@
 
 ## Update (2026-12-05) - replace datetime.utcnow
 - Replaced `datetime.utcnow` in `app/database.py` and `app/main.py` with `utcnow_naive()` (`datetime.now(timezone.utc).replace(tzinfo=None)`).
+
+
+## Update (2026-12-05) - budget check and proposal benefit summary
+- Added `check_lot_budget_limit` in `app/commercial/calculator.py` and re-exported in `app/commercial/service.py`.
+- Added `build_proposal_benefit_summary` in `app/commercial/service.py` to link DB proposal items with lot benefit and budget checks.
