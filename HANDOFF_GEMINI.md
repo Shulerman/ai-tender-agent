@@ -180,3 +180,7 @@
 ## Update (2026-12-05) - lot benefit summary
 - Added `build_lot_benefit_summary` in `app/commercial/service.py` combining savings, margin, and net benefit.
 - Added unit test in `tests/test_lot_benefit_summary.py`.
+
+
+## Update (2026-12-05) - replace datetime.utcnow
+- Replaced `datetime.utcnow` in `app/database.py` and `app/main.py` with `utcnow_naive()` (`datetime.now(timezone.utc).replace(tzinfo=None)`).

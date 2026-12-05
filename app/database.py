@@ -1,4 +1,5 @@
-from datetime import datetime
+from datetime import timezone, datetime
+def utcnow_naive(): return datetime.now(timezone.utc).replace(tzinfo=None)
 import os
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test_ai_tender.db")
 os.environ.setdefault("POSTGRES_PASSWORD", "test_password")
@@ -75,15 +76,15 @@ class SearchQueryDB(Base):
     id = Column(Integer, primary_key=True, index=True)
     query = Column(String(500), nullable=False, unique=True)
     enabled = Column(Boolean, nullable=False, default=True, index=True)
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
-    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, nullable=False, default=utcnow_naive)
+    updated_at = Column(DateTime, nullable=False, default=utcnow_naive, onupdate=utcnow_naive)
 
 
 class TenderSearchRunDB(Base):
     __tablename__ = "tender_search_runs"
 
     id = Column(Integer, primary_key=True, index=True)
-    started_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    started_at = Column(DateTime, nullable=False, default=utcnow_naive)
     finished_at = Column(DateTime, nullable=True)
     status = Column(String(20), nullable=False, default="running")
     triggered_by = Column(String(20), nullable=False, default="manual")
@@ -113,7 +114,7 @@ class TenderSearchRunQueryDB(Base):
     )
     query_text = Column(String(500), nullable=False)
     status = Column(String(20), nullable=False, default="running")
-    started_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    started_at = Column(DateTime, nullable=False, default=utcnow_naive)
     finished_at = Column(DateTime, nullable=True)
     found = Column(Integer, nullable=False, default=0)
     created = Column(Integer, nullable=False, default=0)

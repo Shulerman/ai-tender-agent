@@ -1,4 +1,5 @@
-from datetime import datetime
+from datetime import timezone, datetime
+def utcnow_naive(): return datetime.now(timezone.utc).replace(tzinfo=None)
 from difflib import SequenceMatcher
 import hashlib
 import json
@@ -3898,7 +3899,7 @@ def update_eis_search_query(query_id: int, payload: dict, db: Session = Depends(
         if not isinstance(payload["enabled"], bool):
             raise HTTPException(status_code=422, detail="enabled must be a boolean")
         item.enabled = payload["enabled"]
-    item.updated_at = datetime.utcnow()
+    item.updated_at = utcnow_naive()
     db.commit()
     db.refresh(item)
     return {
@@ -3994,7 +3995,7 @@ def discover_eis_tenders_by_active_queries(
 
             query_run = db.get(TenderSearchRunQueryDB, query_run_id)
             query_run.status = "completed"
-            query_run.finished_at = datetime.utcnow()
+            query_run.finished_at = utcnow_naive()
             query_run.found = len(items)
             query_run.created = created_count
             query_run.updated = updated_count
@@ -4023,7 +4024,7 @@ def discover_eis_tenders_by_active_queries(
                 raise
 
             query_run.status = "failed"
-            query_run.finished_at = datetime.utcnow()
+            query_run.finished_at = utcnow_naive()
             query_run.error_type = type(exc).__name__
             query_run.error_message = str(exc)[:1000]
             db.commit()
@@ -4036,7 +4037,7 @@ def discover_eis_tenders_by_active_queries(
             })
 
     run = db.get(TenderSearchRunDB, run_id)
-    run.finished_at = datetime.utcnow()
+    run.finished_at = utcnow_naive()
     run.queries_succeeded = succeeded
     run.queries_failed = failed
     run.found = totals["found"]
