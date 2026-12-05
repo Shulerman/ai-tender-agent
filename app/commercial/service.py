@@ -2695,3 +2695,36 @@ def group_lot_lines_by_supplier(items: list[dict], margin_percent: str = "15") -
     result = list(grouped.values())
     result.sort(key=lambda entry: entry["cost_total"], reverse=True)
     return result
+
+
+def build_lot_executive_report(
+    items: list[dict],
+    deadline_at=None,
+    margin_percent: str = "15",
+    reference_date=None,
+    reference_time=None,
+    warn_within_days: int = 7,
+    urgent_within_hours: int = 48,
+) -> dict:
+    """Формирует сводный отчёт по лоту: готовность, экономия, поставщики и строки."""
+    readiness = assess_lot_submission_readiness(
+        items=items,
+        deadline_at=deadline_at,
+        margin_percent=margin_percent,
+        reference_date=reference_date,
+        reference_time=reference_time,
+        warn_within_days=warn_within_days,
+        urgent_within_hours=urgent_within_hours,
+    )
+    savings = calculate_quote_savings(items=items)
+    suppliers = group_lot_lines_by_supplier(items=items, margin_percent=margin_percent)
+    rows = build_lot_quote_rows(items=items, margin_percent=margin_percent)
+
+    return {
+        "readiness": readiness,
+        "savings": savings,
+        "suppliers": suppliers,
+        "rows": rows,
+        "lines_count": len(rows),
+        "suppliers_count": len(suppliers),
+    }

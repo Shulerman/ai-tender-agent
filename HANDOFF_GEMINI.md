@@ -160,3 +160,8 @@
 ## Update (2026-12-05) - group lot lines by supplier
 - Added `group_lot_lines_by_supplier` in `app/commercial/service.py` to aggregate selected minimum lot lines per supplier with cost, quote, margin, and savings totals.
 - Added unit tests in `tests/test_group_by_supplier.py`.
+
+
+## Update (2026-12-05) - lot executive report
+- Added `build_lot_executive_report` in `app/commercial/service.py` aggregating readiness, savings, supplier grouping, and flat quote rows.
+- Added unit tests in `tests/test_lot_executive_report.py`.
