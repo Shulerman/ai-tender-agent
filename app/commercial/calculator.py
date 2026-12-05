@@ -233,3 +233,13 @@ def calculate_commercial_result(
         "missing_data": missing_data,
         "items": processed_items,
     }
+
+
+def calculate_lot_net_benefit(
+    savings_amount: Decimal | int | float | str,
+    margin_amount: Decimal | int | float | str,
+) -> Decimal:
+    """Возвращает суммарную чистую выгоду лота (экономия закупки + торговая маржа) с округлением до копеек."""
+    savings = _to_decimal(savings_amount, "savings_amount")
+    margin = _to_decimal(margin_amount, "margin_amount")
+    return (savings + margin).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)

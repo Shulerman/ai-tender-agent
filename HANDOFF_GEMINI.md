@@ -170,3 +170,8 @@
 ## Update (2026-12-05) - lot quote summary CSV export
 - Added `format_lot_quote_rows_csv` in `app/commercial/service.py` to export lot quote summary rows as delimited CSV.
 - Added unit tests in `tests/test_lot_quote_csv.py`.
+
+
+## Update (2026-12-05) - lot net benefit calculation
+- Added `calculate_lot_net_benefit` in `app/commercial/calculator.py` and re-exported in `app/commercial/service.py`.
+- Added unit tests in `tests/test_lot_net_benefit.py`.

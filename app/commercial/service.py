@@ -2767,3 +2767,6 @@ def format_lot_quote_rows_csv(
             "1" if r["missing_offer"] else "0",
         ])
     return buf.getvalue()
+
+
+from app.commercial.calculator import calculate_lot_net_benefit  # noqa: F401
