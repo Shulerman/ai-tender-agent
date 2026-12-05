@@ -396,19 +396,10 @@ description как точное содержание условия, value ос�
     try:
         parsed_result = json.loads(result)
     except json.JSONDecodeError as error:
-        lines = result.splitlines()
-        start = max(0, error.lineno - 4)
-        end = min(len(lines), error.lineno + 3)
-        context = "\n".join(
-            f"{index + 1}: {lines[index]}"
-            for index in range(start, end)
-        )
-
         raise RuntimeError(
             "Gemini вернул некорректный JSON: "
             f"{error.msg} (строка {error.lineno}, "
-            f"позиция {error.colno}, длина ответа: {len(raw_result)} символов)\n"
-            f"Фрагмент ответа около ошибки:\n{context}"
+            f"позиция {error.colno}, длина ответа: {len(raw_result)} символов)"
         ) from error
 
     try:

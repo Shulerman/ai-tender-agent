@@ -114,3 +114,9 @@
 - Fixed missing 	imedelta import in pp/commercial/service.py.
 - Initialized xpiring_offers_summary before requirement loop in pp/commercial/service.py to avoid NameError.
 - Verified SQLite test run after loading app models (Base.metadata.create_all, 29 tables): 	est_commercial_import_api.py (45 passed) and 	est_commercial_proposal_service.py, 	est_excel_importer.py, 	est_full_tender_analysis_api.py (71 passed).
+
+
+## Update (2026-12-05) — full test suite green (484 passed)
+- Removed raw JSON snippet leak from RuntimeError in pp/ai/technical_analyst.py while keeping JSONDecodeError cause and diagnostics.
+- Verified full test suite (pytest tests -q) on 29 SQLite tables: 484 passed, 0 failed.
+- Cleaned backup files, transaction folders, and temporary *.db artifacts.
