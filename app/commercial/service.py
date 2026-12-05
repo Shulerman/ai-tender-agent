@@ -2665,3 +2665,33 @@ def build_lot_quote_rows(items: list[dict], margin_percent: str = "15") -> list[
         })
 
     return rows
+
+
+def group_lot_lines_by_supplier(items: list[dict], margin_percent: str = "15") -> list[dict]:
+    """Группирует выбранные минимальные позиции лота по поставщику с суммами закупки и КП."""
+    rows = build_lot_quote_rows(items=items, margin_percent=margin_percent)
+    grouped: dict[str, dict] = {}
+
+    for row in rows:
+        if row["missing_offer"] or not row["supplier"]:
+            continue
+        supplier_name = str(row["supplier"])
+        if supplier_name not in grouped:
+            grouped[supplier_name] = {
+                "supplier": supplier_name,
+                "lines_count": 0,
+                "cost_total": Decimal("0.00"),
+                "quote_total": Decimal("0.00"),
+                "margin_amount": Decimal("0.00"),
+                "savings_vs_max": Decimal("0.00"),
+            }
+        bucket = grouped[supplier_name]
+        bucket["lines_count"] += 1
+        bucket["cost_total"] = (bucket["cost_total"] + row["cost_total"]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        bucket["quote_total"] = (bucket["quote_total"] + row["quote_total"]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        bucket["margin_amount"] = (bucket["margin_amount"] + row["margin_amount"]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        bucket["savings_vs_max"] = (bucket["savings_vs_max"] + row["savings_vs_max"]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    result = list(grouped.values())
+    result.sort(key=lambda entry: entry["cost_total"], reverse=True)
+    return result

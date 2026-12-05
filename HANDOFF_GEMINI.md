@@ -155,3 +155,8 @@
 ## Update (2026-12-05) - flat lot quote summary rows
 - Added `build_lot_quote_rows` in `app/commercial/service.py` to build per-line quote rows with best supplier, cost, quote total, margin amount, and savings vs max offer.
 - Added unit tests in `tests/test_lot_quote_rows.py`.
+
+
+## Update (2026-12-05) - group lot lines by supplier
+- Added `group_lot_lines_by_supplier` in `app/commercial/service.py` to aggregate selected minimum lot lines per supplier with cost, quote, margin, and savings totals.
+- Added unit tests in `tests/test_group_by_supplier.py`.
