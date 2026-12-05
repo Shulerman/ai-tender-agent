@@ -276,6 +276,68 @@ def _detect_extension(content: bytes, original_name: str) -> str:
     return mimetypes.guess_extension("application/octet-stream") or ".bin"
 
 
+def _extract_zip_child_documents(
+    db: Any,
+    *,
+    tender_id: int | None,
+    archive_path: Path,
+    parent_original_name: str,
+    max_files: int = 25,
+    max_total_bytes: int = 50 * 1024 * 1024,
+) -> list[TenderDocumentDB]:
+    """Безопасно извлекает поддерживаемые документы из ZIP-архива ЕИС."""
+    extracted_docs: list[TenderDocumentDB] = []
+    total_extracted_bytes = 0
+    seen_members = 0
+    base_dir = EIS_DOCUMENTS_DIR.resolve()
+    base_dir.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(archive_path, "r") as archive:
+        for info in archive.infolist():
+            if info.is_dir():
+                continue
+            raw_name = info.filename.replace("\\", "/")
+            member_path = Path(raw_name)
+            if member_path.is_absolute() or ".." in member_path.parts:
+                continue
+            seen_members += 1
+            if seen_members > max_files:
+                break
+            if info.file_size > max_total_bytes:
+                continue
+
+            member_bytes = archive.read(info)
+            if not member_bytes:
+                continue
+            total_extracted_bytes += len(member_bytes)
+            if total_extracted_bytes > max_total_bytes:
+                break
+
+            child_name = _safe_original_name(f"{parent_original_name}:{member_path.name}")
+            child_ext = _detect_extension(member_bytes, child_name)
+            if child_ext not in SUPPORTED_EXTENSIONS:
+                continue
+
+            child_digest = hashlib.sha256(member_bytes).hexdigest()
+            child_stored_path = (base_dir / f"{uuid.uuid4()}{child_ext}").resolve()
+            if not str(child_stored_path).startswith(str(base_dir)):
+                continue
+            child_stored_path.write_bytes(member_bytes)
+
+            child_doc = _create_tender_document(
+                db,
+                tender_id=tender_id,
+                original_name=child_name,
+                file_path=str(child_stored_path),
+                file_hash=child_digest,
+                extension=child_ext,
+                size_bytes=len(member_bytes),
+            )
+            extracted_docs.append(child_doc)
+
+    return extracted_docs
+
+
 def _create_tender_document(
     db: Any,
     *,
@@ -473,6 +535,13 @@ def collect_tender_documents(
                     extension=extension,
                     size_bytes=len(content),
                 )
+                if extension == ".zip":
+                    _extract_zip_child_documents(
+                        db,
+                        tender_id=tender_id,
+                        archive_path=stored_path,
+                        parent_original_name=original_name,
+                    )
 
                 version.content_hash = digest
                 version.file_path = str(stored_path)

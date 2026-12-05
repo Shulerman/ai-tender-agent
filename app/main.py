@@ -1,5 +1,6 @@
 from datetime import timezone, datetime
 from app.commercial.service import build_proposal_benefit_summary
+import os
 def utcnow_naive(): return datetime.now(timezone.utc).replace(tzinfo=None)
 from difflib import SequenceMatcher
 import hashlib
@@ -2121,17 +2122,28 @@ async def analyze_full(payload: dict):
             detail="Document text is required",
         )
 
+    if not os.getenv("GEMINI_API_KEY"):
+        raise HTTPException(
+            status_code=503,
+            detail="Не задан GEMINI_API_KEY для выполнения полного анализа закупки",
+        )
+
     try:
         result = await analyze_full_tender(document_text)
         return {
             "message": "Full tender analysis completed",
             "analysis": result,
         }
-    except Exception:
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=str(exc) or "Ошибка конфигурации AI анализа",
+        ) from exc
+    except Exception as exc:
         raise HTTPException(
             status_code=500,
-            detail="Ошибка полного анализа закупки",
-        )
+            detail=f"Ошибка полного анализа закупки: {exc}",
+        ) from exc
 
 
 

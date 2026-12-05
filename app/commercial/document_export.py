@@ -1,3 +1,4 @@
+from datetime import datetime
 from pathlib import Path
 
 from docx import Document
@@ -36,7 +37,7 @@ def _format_offer_validity_detail(item):
     if valid_until is None and delivery_ref.get("offer_valid_until"):
         raw_dt = str(delivery_ref.get("offer_valid_until"))
         try:
-            valid_until = datetime.datetime.fromisoformat(raw_dt)
+            valid_until = datetime.fromisoformat(raw_dt)
         except ValueError:
             return f"{raw_dt} (истекает скоро)" if expiring_soon else raw_dt
 

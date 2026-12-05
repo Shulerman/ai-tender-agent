@@ -311,3 +311,32 @@ def test_one_failed_file_does_not_stop_other_files(
     }
     assert versions[by_uid["UID-BAD"].id].download_status == "failed"
     assert versions[by_uid["UID-GOOD"].id].download_status == "downloaded"
+
+
+def test_extract_zip_child_documents_filters_and_blocks_traversal(tmp_path, monkeypatch, eis_test_records):
+    import io
+    import zipfile
+
+    db, tender, _ = eis_test_records
+    target_dir = tmp_path / "eis_docs"
+    monkeypatch.setattr(eis_documents, "EIS_DOCUMENTS_DIR", target_dir)
+
+    archive_path = tmp_path / "bundle.zip"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("spec/tz.html", "<html><body><p>Техническое задание из архива</p></body></html>")
+        zf.writestr("../../outside.html", "<html><body><p>Traversal attempt</p></body></html>")
+        zf.writestr("notes.bin", b"\x00\x01\x02")
+    archive_path.write_bytes(buf.getvalue())
+
+    created = eis_documents._extract_zip_child_documents(
+        db,
+        tender_id=tender.id,
+        archive_path=archive_path,
+        parent_original_name="bundle.zip",
+    )
+
+    assert len(created) == 1
+    assert created[0].tender_id == tender.id
+    assert created[0].detected_extension == ".html"
+    assert not (tmp_path / "outside.html").exists()

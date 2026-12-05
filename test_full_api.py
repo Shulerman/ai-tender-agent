@@ -1,3 +1,4 @@
+import os
 from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
@@ -17,7 +18,7 @@ def test_full_analysis_endpoint():
         "legal_analysis": {"procurement_law": "44-ФЗ"},
     }
 
-    with patch(
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "test_key"}, clear=False), patch(
         "app.main.analyze_full_tender",
         new_callable=AsyncMock,
     ) as analyzer:
@@ -37,7 +38,7 @@ def test_full_analysis_endpoint():
     print("1. Полный анализ возвращает HTTP 200.")
     print("2. Результаты технического и юридического анализа сохранены.")
 
-    with patch(
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "test_key"}, clear=False), patch(
         "app.main.analyze_full_tender",
         new_callable=AsyncMock,
     ) as analyzer:
@@ -52,7 +53,7 @@ def test_full_analysis_endpoint():
     print("3. Пустой документ отклоняется с HTTP 400.")
     print("4. Анализатор не вызывается для пустого документа.")
 
-    with patch(
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "test_key"}, clear=False), patch(
         "app.main.analyze_full_tender",
         new_callable=AsyncMock,
     ) as analyzer:
