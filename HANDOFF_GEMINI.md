@@ -135,3 +135,8 @@
 ## Update (2026-12-05) - lot submission deadline window
 - Added `evaluate_lot_submission_window` in `app/commercial/service.py` for UTC deadline status (`overdue`, `urgent`, `active`, `no_deadline`).
 - Added unit tests in `tests/test_lot_submission_window.py`.
+
+
+## Update (2026-12-05) - lot submission readiness aggregator
+- Added `assess_lot_submission_readiness` in `app/commercial/service.py` combining deadline window, best quote calculation, and supplier offer expiration.
+- Added unit tests in `tests/test_lot_submission_readiness.py`.

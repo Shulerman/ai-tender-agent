@@ -2431,3 +2431,65 @@ def evaluate_lot_submission_window(
         "hours_remaining": hours_remaining,
         "can_submit": can_submit,
     }
+
+
+def assess_lot_submission_readiness(
+    items: list[dict],
+    deadline_at=None,
+    margin_percent="15",
+    reference_date=None,
+    reference_time=None,
+    warn_within_days: int = 7,
+    urgent_within_hours: int = 48,
+) -> dict:
+    """Формирует сводку готовности лота: дедлайн, КП, покрытие позиций и сроки КП."""
+    window = evaluate_lot_submission_window(
+        deadline_at=deadline_at,
+        reference_time=reference_time,
+        urgent_within_hours=urgent_within_hours,
+    )
+    quote = calculate_best_commercial_quote(items=items, margin_percent=margin_percent)
+
+    expired_offers = 0
+    expiring_soon_offers = 0
+    for item in items:
+        for offer in (item.get("offers") or []):
+            exp_info = classify_offer_expiration(
+                valid_until=offer.get("valid_until"),
+                reference_date=reference_date,
+                warn_within_days=warn_within_days,
+            )
+            if exp_info["status"] == "expired":
+                expired_offers += 1
+            elif exp_info["status"] == "expiring_soon":
+                expiring_soon_offers += 1
+
+    blockers = []
+    warnings = []
+    if not window["can_submit"]:
+        blockers.append("deadline_overdue")
+    elif window["status"] == "urgent":
+        warnings.append("deadline_urgent")
+
+    if quote["has_missing_offers"]:
+        blockers.append("missing_supplier_offers")
+
+    if expired_offers > 0:
+        warnings.append("expired_supplier_offers")
+    if expiring_soon_offers > 0:
+        warnings.append("expiring_soon_supplier_offers")
+
+    return {
+        "ready_to_submit": len(blockers) == 0,
+        "blockers": blockers,
+        "warnings": warnings,
+        "submission_window": window,
+        "quote_summary": {
+            "cost_total": quote["cost_total"],
+            "quote_total": quote["quote_total"],
+            "profit_total": quote["profit_total"],
+            "has_missing_offers": quote["has_missing_offers"],
+        },
+        "expired_offers_count": expired_offers,
+        "expiring_soon_offers_count": expiring_soon_offers,
+    }
