@@ -130,3 +130,8 @@
 ## Update (2026-12-05) — quote calculator, price validation & offer expiration
 - Added calculate_best_commercial_quote, alidate_price_list_rows, and classify_offer_expiration in pp/commercial/service.py (with ROUND_HALF_UP import).
 - Added unit tests in 	ests/test_commercial_quote_calc.py, 	ests/test_price_list_validation.py, and 	ests/test_offer_expiration.py.
+
+
+## Update (2026-12-05) - lot submission deadline window
+- Added `evaluate_lot_submission_window` in `app/commercial/service.py` for UTC deadline status (`overdue`, `urgent`, `active`, `no_deadline`).
+- Added unit tests in `tests/test_lot_submission_window.py`.

@@ -2384,3 +2384,50 @@ def classify_offer_expiration(
         "days_remaining": days_remaining,
         "is_usable": is_usable,
     }
+
+
+def evaluate_lot_submission_window(
+    deadline_at,
+    reference_time=None,
+    urgent_within_hours: int = 48,
+) -> dict:
+    """Оценивает окно подачи заявки по лоту относительно текущего момента."""
+    from datetime import datetime, timezone
+
+    def _to_utc_dt(val):
+        if val is None:
+            return None
+        if isinstance(val, datetime):
+            dt = val
+        else:
+            dt = datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    ref = _to_utc_dt(reference_time) or datetime.now(timezone.utc)
+    deadline = _to_utc_dt(deadline_at)
+    if deadline is None:
+        return {
+            "status": "no_deadline",
+            "hours_remaining": None,
+            "can_submit": True,
+        }
+
+    delta_seconds = (deadline - ref).total_seconds()
+    hours_remaining = round(delta_seconds / 3600, 2)
+    if delta_seconds < 0:
+        status = "overdue"
+        can_submit = False
+    elif hours_remaining <= urgent_within_hours:
+        status = "urgent"
+        can_submit = True
+    else:
+        status = "active"
+        can_submit = True
+
+    return {
+        "status": status,
+        "hours_remaining": hours_remaining,
+        "can_submit": can_submit,
+    }
