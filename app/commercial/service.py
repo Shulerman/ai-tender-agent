@@ -2606,3 +2606,62 @@ def calculate_quote_savings(items: list[dict]) -> dict:
         "total_savings": total_savings,
         "savings_percent": savings_percent,
     }
+
+
+def build_lot_quote_rows(items: list[dict], margin_percent: str = "15") -> list[dict]:
+    """Формирует плоскую сводку позиций лота с лучшим КП, маржой и экономией."""
+    margin_rate = Decimal(str(margin_percent).replace(",", ".").strip()) / Decimal("100")
+    rows = []
+
+    for item in (items or []):
+        qty = Decimal(str(item.get("quantity", "0")))
+        valid_offers = []
+        for offer in (item.get("offers") or []):
+            if offer.get("price") is None:
+                continue
+            try:
+                p = Decimal(str(offer["price"]).replace(",", ".").strip())
+                if p.is_finite() and p >= Decimal("0"):
+                    valid_offers.append((p, offer.get("supplier")))
+            except Exception:
+                continue
+
+        if not valid_offers or qty <= Decimal("0"):
+            rows.append({
+                "line_id": item.get("line_id"),
+                "name": item.get("name", ""),
+                "quantity": qty,
+                "supplier": None,
+                "unit_cost": None,
+                "cost_total": Decimal("0.00"),
+                "quote_total": Decimal("0.00"),
+                "margin_amount": Decimal("0.00"),
+                "savings_vs_max": Decimal("0.00"),
+                "missing_offer": True,
+            })
+            continue
+
+        valid_offers.sort(key=lambda pair: pair[0])
+        best_price, best_supplier = valid_offers[0]
+        worst_price = valid_offers[-1][0]
+
+        cost_total = (best_price * qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        quote_total = (cost_total * (Decimal("1") + margin_rate)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        margin_amount = (quote_total - cost_total).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        worst_total = (worst_price * qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        savings_vs_max = (worst_total - cost_total).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+        rows.append({
+            "line_id": item.get("line_id"),
+            "name": item.get("name", ""),
+            "quantity": qty,
+            "supplier": best_supplier,
+            "unit_cost": best_price,
+            "cost_total": cost_total,
+            "quote_total": quote_total,
+            "margin_amount": margin_amount,
+            "savings_vs_max": savings_vs_max,
+            "missing_offer": False,
+        })
+
+    return rows

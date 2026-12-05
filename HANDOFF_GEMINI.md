@@ -150,3 +150,8 @@
 ## Update (2026-12-05) - lot quote savings calculation
 - Added `calculate_quote_savings` in `app/commercial/service.py` to compute per-line and total savings (amount and percent) between best and worst valid supplier prices.
 - Added unit tests in `tests/test_quote_savings.py`.
+
+
+## Update (2026-12-05) - flat lot quote summary rows
+- Added `build_lot_quote_rows` in `app/commercial/service.py` to build per-line quote rows with best supplier, cost, quote total, margin amount, and savings vs max offer.
+- Added unit tests in `tests/test_lot_quote_rows.py`.
