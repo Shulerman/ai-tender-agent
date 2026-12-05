@@ -2770,3 +2770,27 @@ def format_lot_quote_rows_csv(
 
 
 from app.commercial.calculator import calculate_lot_net_benefit  # noqa: F401
+
+
+def build_lot_benefit_summary(
+    items: list[dict],
+    margin_percent: str = "15",
+) -> dict:
+    """Формирует сводку лота с учётом экономии, торговой маржи и суммарной чистой выгоды."""
+    report = build_lot_executive_report(items=items, margin_percent=margin_percent)
+    savings_block = report.get("savings") or {}
+    readiness_block = report.get("readiness") or {}
+    quote_summary = readiness_block.get("quote_summary") or {}
+
+    savings_amount = savings_block.get("total_savings", Decimal("0.00"))
+    margin_amount = quote_summary.get("profit_total", Decimal("0.00"))
+    net_benefit = calculate_lot_net_benefit(
+        savings_amount=savings_amount,
+        margin_amount=margin_amount,
+    )
+    return {
+        **report,
+        "savings_amount": savings_amount,
+        "margin_amount": margin_amount,
+        "net_benefit": net_benefit,
+    }

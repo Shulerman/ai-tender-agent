@@ -175,3 +175,8 @@
 ## Update (2026-12-05) - lot net benefit calculation
 - Added `calculate_lot_net_benefit` in `app/commercial/calculator.py` and re-exported in `app/commercial/service.py`.
 - Added unit tests in `tests/test_lot_net_benefit.py`.
+
+
+## Update (2026-12-05) - lot benefit summary
+- Added `build_lot_benefit_summary` in `app/commercial/service.py` combining savings, margin, and net benefit.
+- Added unit test in `tests/test_lot_benefit_summary.py`.
