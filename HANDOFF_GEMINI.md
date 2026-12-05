@@ -120,3 +120,8 @@
 - Removed raw JSON snippet leak from RuntimeError in pp/ai/technical_analyst.py while keeping JSONDecodeError cause and diagnostics.
 - Verified full test suite (pytest tests -q) on 29 SQLite tables: 484 passed, 0 failed.
 - Cleaned backup files, transaction folders, and temporary *.db artifacts.
+
+
+## Update (2026-12-05) — commercial import tests & repo cleanup
+- Added 	ests/__init__.py, 	ests/test_commercial_import_errors_api.py, and 	ests/test_commercial_supplier_imports_api.py.
+- Cleaned backup files, transaction folders, stray plan files, and temporary SQLite databases.
