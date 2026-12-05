@@ -23,3 +23,7 @@ data/documents/
 
 # Uploaded commercial supplier price lists
 data/commercial/price_lists/
+
+backups/
+certs/
+data/
