@@ -1,4 +1,5 @@
 from sqlalchemy import or_
+import re
 from sqlalchemy.orm import Session
 
 from app.database import (

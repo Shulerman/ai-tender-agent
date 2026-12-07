@@ -1911,8 +1911,8 @@ def get_tender_summary(
                 "issues": proposal.issues or [],
                 "generated_at": proposal.generated_at,
                 "export_urls": {
-                    "docx": f"/commercial/proposals/{proposal.id}/export/docx",
-                    "xlsx": f"/commercial/proposals/{proposal.id}/export/xlsx",
+                    "docx": f"/commercial/proposals/{proposal.id}/document",
+                    "xlsx": f"/commercial/proposals/{proposal.id}/spreadsheet",
                 },
             }
 
@@ -1953,6 +1953,7 @@ def get_tender_summary(
                 "document_uuid": doc.document_uuid,
                 "original_name": getattr(doc, "original_name", None),
                 "processing_status": getattr(doc, "processing_status", None),
+                "extraction_error": getattr(doc, "extraction_error", None),
                 "detected_extension": getattr(doc, "detected_extension", None),
                 "size_bytes": getattr(doc, "size_bytes", None),
             }
@@ -3229,18 +3230,6 @@ def get_commercial_proposal(
         _payload["budget_check"] = _summary["budget_check"]
     return _payload
 
-def get_commercial_proposal(
-    proposal_id: int,
-    budget_limit: float | None = None,
-    db: Session = Depends(get_db),
-):
-    """Возвращает одну версию КП с сохранёнными снимками позиций."""
-
-    proposal = db.get(CommercialProposalDB, proposal_id)
-    if proposal is None:
-        raise HTTPException(status_code=404, detail="Версия коммерческого предложения не найдена")
-
-    return _commercial_proposal_payload(db, proposal)
 
 @app.get("/commercial/proposals/{proposal_id}/document")
 def export_commercial_proposal_document(

@@ -3,7 +3,7 @@ import pytest
 
 from app import main as main_module
 from app.database import SessionLocal
-from test_commercial_proposal_service import scenario
+from tests.test_commercial_proposal_service import scenario
 
 
 @pytest.fixture

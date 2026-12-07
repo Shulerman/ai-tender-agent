@@ -27,3 +27,4 @@ data/commercial/price_lists/
 backups/
 certs/
 data/
+*.db
