@@ -3891,40 +3891,57 @@ def read_commercial_match_evidence_verifications(
     ]
 
 
+def _normalize_region(raw_region: Any) -> str | None:
+    if raw_region is None:
+        return None
+    if not isinstance(raw_region, str):
+        raise HTTPException(status_code=422, detail="region must be a string or null")
+    cleaned = raw_region.strip()
+    if len(cleaned) > 200:
+        raise HTTPException(status_code=422, detail="region must contain at most 200 characters")
+    return cleaned or None
+
+
+def _serialize_search_query(item: SearchQueryDB) -> dict[str, Any]:
+    return {
+        "id": item.id,
+        "query": item.query,
+        "region": item.region,
+        "enabled": item.enabled,
+        "created_at": item.created_at,
+        "updated_at": item.updated_at,
+    }
+
+
 @app.post("/tenders/discovery/queries", status_code=201)
 def create_eis_search_query(payload: dict, db: Session = Depends(get_db)):
     query = payload.get("query")
     if not isinstance(query, str) or not query.strip() or len(query.strip()) > 500:
         raise HTTPException(status_code=422, detail="query must contain 1 to 500 characters")
     normalized = query.strip()
+    normalized_region = _normalize_region(payload.get("region"))
     if any(item.query.casefold() == normalized.casefold()
            for item in db.query(SearchQueryDB).all()):
         raise HTTPException(status_code=409, detail="Search query already exists")
-    item = SearchQueryDB(query=normalized, enabled=True)
+    item = SearchQueryDB(query=normalized, region=normalized_region, enabled=True)
     db.add(item)
     db.commit()
     db.refresh(item)
-    return {
-        "id": item.id, "query": item.query, "enabled": item.enabled,
-        "created_at": item.created_at, "updated_at": item.updated_at,
-    }
+    return _serialize_search_query(item)
 
 
 @app.get("/tenders/discovery/queries")
 def list_eis_search_queries(db: Session = Depends(get_db)):
     return [
-        {
-            "id": item.id, "query": item.query, "enabled": item.enabled,
-            "created_at": item.created_at, "updated_at": item.updated_at,
-        }
+        _serialize_search_query(item)
         for item in db.query(SearchQueryDB).order_by(SearchQueryDB.id).all()
     ]
 
 
 @app.patch("/tenders/discovery/queries/{query_id}")
 def update_eis_search_query(query_id: int, payload: dict, db: Session = Depends(get_db)):
-    if not payload or set(payload) - {"query", "enabled"}:
-        raise HTTPException(status_code=422, detail="Only query and enabled fields can be updated")
+    if not payload or set(payload) - {"query", "region", "enabled"}:
+        raise HTTPException(status_code=422, detail="Only query, region and enabled fields can be updated")
     item = db.get(SearchQueryDB, query_id)
     if item is None:
         raise HTTPException(status_code=404, detail="Search query not found")
@@ -3937,6 +3954,8 @@ def update_eis_search_query(query_id: int, payload: dict, db: Session = Depends(
                for other in db.query(SearchQueryDB).all()):
             raise HTTPException(status_code=409, detail="Search query already exists")
         item.query = value
+    if "region" in payload:
+        item.region = _normalize_region(payload["region"])
     if "enabled" in payload:
         if not isinstance(payload["enabled"], bool):
             raise HTTPException(status_code=422, detail="enabled must be a boolean")
@@ -3944,10 +3963,7 @@ def update_eis_search_query(query_id: int, payload: dict, db: Session = Depends(
     item.updated_at = utcnow_naive()
     db.commit()
     db.refresh(item)
-    return {
-        "id": item.id, "query": item.query, "enabled": item.enabled,
-        "created_at": item.created_at, "updated_at": item.updated_at,
-    }
+    return _serialize_search_query(item)
 
 
 @app.delete("/tenders/discovery/queries/{query_id}")
@@ -3977,12 +3993,13 @@ def discover_eis_tenders_by_active_queries(
             detail="triggered_by must be manual or scheduled",
         )
 
-    queries = (
+    latest_query = (
         db.query(SearchQueryDB)
         .filter(SearchQueryDB.enabled.is_(True))
-        .order_by(SearchQueryDB.id)
-        .all()
+        .order_by(SearchQueryDB.id.desc())
+        .first()
     )
+    queries = [latest_query] if latest_query is not None else []
 
     run = TenderSearchRunDB(
         status="running",
@@ -4024,7 +4041,8 @@ def discover_eis_tenders_by_active_queries(
         query_run_id = query_run.id
 
         try:
-            items = EIS44FZClient().search(query=query_text, page=1)
+            query_region = getattr(saved_query, "region", None)
+            items = EIS44FZClient().search(query=query_text, page=1, region=query_region)
             saved = import_results(db, items)
             document_metrics = collect_documents_for_discovered_tenders(db, items, saved)
 

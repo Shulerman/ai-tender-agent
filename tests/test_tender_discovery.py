@@ -177,7 +177,7 @@ def test_eis_discovery_api_imports_and_reports_results(monkeypatch):
     from app.main import app, discover_eis_tenders
 
     class FakeClient:
-        def search(self, query=None, *, page=1):
+        def search(self, query=None, *, page=1, region=None):
             assert query == "медицинское оборудование"
             assert page == 2
             return [
@@ -238,7 +238,7 @@ def test_eis_discovery_api_maps_http_errors_to_bad_gateway(monkeypatch):
     from app.main import discover_eis_tenders
 
     class FailingClient:
-        def search(self, query=None, *, page=1):
+        def search(self, query=None, *, page=1, region=None):
             request = httpx.Request("GET", "https://zakupki.gov.ru/")
             raise httpx.ConnectError("connection failed", request=request)
 
@@ -261,8 +261,9 @@ def test_eis_ssl_context_trusts_ministry_root_ca():
 def test_import_results_persists_new_and_updates_existing_tender():
     from uuid import uuid4
 
-    from app.database import SessionLocal, TenderDB
+    from app.database import SessionLocal, TenderDB, engine, ensure_search_query_region_column
 
+    ensure_search_query_region_column(engine)
     db = SessionLocal()
     tender_id = f"EIS-INTEGRATION-{uuid4().hex}"
 
@@ -311,11 +312,12 @@ def test_import_results_persists_new_and_updates_existing_tender():
 def test_search_query_crud_persists_and_toggles():
     from uuid import uuid4
     from fastapi import HTTPException
-    from app.database import SessionLocal, SearchQueryDB
+    from app.database import SessionLocal, SearchQueryDB, engine, ensure_search_query_region_column
     from app.main import (
         create_eis_search_query, update_eis_search_query,
         list_eis_search_queries, delete_eis_search_query,
     )
+    ensure_search_query_region_column(engine)
     db = SessionLocal()
     query_text = "integration-" + uuid4().hex
     created_id = None
@@ -346,14 +348,15 @@ def test_search_query_crud_persists_and_toggles():
 def test_active_search_runs_only_enabled_queries(monkeypatch):
     import app.tenders.eis_44fz as eis_module
     from uuid import uuid4
-    from app.database import SessionLocal, SearchQueryDB
+    from app.database import SessionLocal, SearchQueryDB, engine, ensure_search_query_region_column
     from app.main import discover_eis_tenders_by_active_queries
 
+    ensure_search_query_region_column(engine)
     db = SessionLocal()
     prefix = "active-test-" + uuid4().hex
 
     class FakeClient:
-        def search(self, query=None, *, page=1):
+        def search(self, query=None, *, page=1, region=None):
             assert page == 1
             return [{"tender_id": "ACTIVE-TEST-101", "title": "Тестовая закупка", "law": "44-ФЗ"}]
 
@@ -365,8 +368,9 @@ def test_active_search_runs_only_enabled_queries(monkeypatch):
 
     try:
         db.add_all([
-            SearchQueryDB(query=prefix + "-enabled", enabled=True),
+            SearchQueryDB(query=prefix + "-older", enabled=True),
             SearchQueryDB(query=prefix + "-disabled", enabled=False),
+            SearchQueryDB(query=prefix + "-enabled", enabled=True),
         ])
         db.commit()
         result = discover_eis_tenders_by_active_queries(db)
@@ -389,6 +393,7 @@ def test_active_search_records_partial_failures(monkeypatch):
     from uuid import uuid4
 
     import app.tenders.eis_44fz as eis_module
+    from app.database import ensure_search_query_region_column, engine
     from app.database import (
         SessionLocal,
         SearchQueryDB,
@@ -397,12 +402,13 @@ def test_active_search_records_partial_failures(monkeypatch):
     )
     from app.main import discover_eis_tenders_by_active_queries
 
+    ensure_search_query_region_column(engine)
     db = SessionLocal()
     prefix = "run-history-" + uuid4().hex
     run_id = None
 
     class FakeClient:
-        def search(self, query=None, *, page=1):
+        def search(self, query=None, *, page=1, region=None):
             if query.endswith("-fails"):
                 raise httpx.ConnectError("simulated EIS connection failure")
             return [{
@@ -429,16 +435,16 @@ def test_active_search_records_partial_failures(monkeypatch):
         result = discover_eis_tenders_by_active_queries(db)
         run_id = result["run_id"]
 
-        assert result["status"] == "partial"
-        assert result["queries_processed"] == 2
-        assert result["created"] == 1
+        assert result["status"] == "failed"
+        assert result["queries_processed"] == 1
+        assert result["created"] == 0
 
         run = db.get(TenderSearchRunDB, run_id)
         assert run is not None
-        assert run.queries_total == 2
-        assert run.queries_succeeded == 1
+        assert run.queries_total == 1
+        assert run.queries_succeeded == 0
         assert run.queries_failed == 1
-        assert run.status == "partial"
+        assert run.status == "failed"
 
         records = (
             db.query(TenderSearchRunQueryDB)
@@ -446,13 +452,11 @@ def test_active_search_records_partial_failures(monkeypatch):
             .order_by(TenderSearchRunQueryDB.id)
             .all()
         )
-        assert len(records) == 2
-        assert [item.status for item in records] == [
-            "completed", "failed"
-        ]
-        assert records[1].query_text == prefix + "-fails"
-        assert records[1].error_type == "ConnectError"
-        assert records[1].error_message
+        assert len(records) == 1
+        assert [item.status for item in records] == ["failed"]
+        assert records[0].query_text == prefix + "-fails"
+        assert records[0].error_type == "ConnectError"
+        assert records[0].error_message
 
     finally:
         if run_id is not None:
@@ -463,6 +467,40 @@ def test_active_search_records_partial_failures(monkeypatch):
                 id=run_id
             ).delete(synchronize_session=False)
 
+        db.query(SearchQueryDB).filter(
+            SearchQueryDB.query.like(prefix + "%")
+        ).delete(synchronize_session=False)
+        db.commit()
+        db.close()
+
+
+def test_active_discovery_passes_region_from_latest_query(monkeypatch):
+    from uuid import uuid4
+
+    import app.tenders.eis_44fz as eis_module
+    from app.database import SessionLocal, SearchQueryDB, engine, ensure_search_query_region_column
+    from app.main import discover_eis_tenders_by_active_queries
+
+    ensure_search_query_region_column(engine)
+    db = SessionLocal()
+    prefix = "region-query-" + uuid4().hex
+    seen_calls = []
+
+    class FakeClient:
+        def search(self, query=None, *, page=1, region=None):
+            seen_calls.append({"query": query, "page": page, "region": region})
+            return []
+
+    monkeypatch.setattr(eis_module, "EIS44FZClient", FakeClient)
+
+    try:
+        db.add(SearchQueryDB(query=prefix + "-item", region="Москва", enabled=True))
+        db.commit()
+
+        result = discover_eis_tenders_by_active_queries(db)
+        assert result["queries_processed"] == 1
+        assert seen_calls == [{"query": prefix + "-item", "page": 1, "region": "Москва"}]
+    finally:
         db.query(SearchQueryDB).filter(
             SearchQueryDB.query.like(prefix + "%")
         ).delete(synchronize_session=False)

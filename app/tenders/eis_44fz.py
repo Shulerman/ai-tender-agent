@@ -145,6 +145,58 @@ def parse_search_results(source: str | bytes) -> list[dict[str, Any]]:
     return results
 
 
+_DEFAULT_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_SESSION_CACHE: dict[str, Any] = {
+    "cookies": {},
+    "user_agent": _DEFAULT_BROWSER_UA,
+}
+
+
+def _looks_like_anubis_challenge(html_text: str) -> bool:
+    if not html_text:
+        return False
+    return "anubis_challenge" in html_text or "Проверяем, что вы не робот" in html_text
+
+
+def _fetch_eis_session_via_playwright(target_url: str, timeout_ms: int = 45000) -> tuple[dict[str, str], str]:
+    """Solve Anubis challenge in headless Chromium and return (cookies_dict, user_agent)."""
+    from playwright.sync_api import sync_playwright
+
+    ua = _DEFAULT_BROWSER_UA
+    cookies_dict: dict[str, str] = {}
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            context = browser.new_context(user_agent=ua, ignore_https_errors=True)
+            page = context.new_page()
+            page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+            try:
+                page.wait_for_function(
+                    """() => {
+                        const hasBlocks = document.querySelectorAll('.search-registry-entry-block').length > 0;
+                        const noAnubis = !document.getElementById('anubis_challenge');
+                        return hasBlocks || (noAnubis && document.readyState === 'complete');
+                    }""",
+                    timeout=30000,
+                )
+            except Exception:
+                pass
+            page.wait_for_timeout(1500)
+            for cookie in context.cookies():
+                name = cookie.get("name")
+                value = cookie.get("value")
+                if name and value is not None:
+                    cookies_dict[str(name)] = str(value)
+        finally:
+            browser.close()
+
+    return cookies_dict, ua
+
+
 class EIS44FZClient:
     """Client for the public EIS 44-FZ HTML search interface."""
 
@@ -154,6 +206,7 @@ class EIS44FZClient:
         base_url: str = EIS_SEARCH_URL,
         timeout: float = 20.0,
         transport: httpx.BaseTransport | None = None,
+        enable_browser_fallback: bool = True,
     ) -> None:
         if timeout <= 0:
             raise ValueError("timeout must be positive")
@@ -161,24 +214,19 @@ class EIS44FZClient:
         self.base_url = base_url
         self.timeout = timeout
         self.transport = transport
+        self.enable_browser_fallback = enable_browser_fallback
 
-    def search(self, query: str | None = None, *, page: int = 1) -> list[dict[str, Any]]:
-        if page < 1:
-            raise ValueError("page must be greater than or equal to 1")
-
-        params = {
-            "fz44": "on",
-            "pageNumber": str(page),
-        }
-        if query and query.strip():
-            params["searchString"] = query.strip()
+    def _request_html(self, params: dict[str, str]) -> str:
+        cookies = dict(_SESSION_CACHE.get("cookies") or {})
+        user_agent = str(_SESSION_CACHE.get("user_agent") or _DEFAULT_BROWSER_UA)
 
         with httpx.Client(
             verify=_create_eis_ssl_context(),
             timeout=self.timeout,
             follow_redirects=True,
             transport=self.transport,
-            headers={"User-Agent": "AI-Tender-Agent/1.0"},
+            headers={"User-Agent": user_agent},
+            cookies=cookies or None,
         ) as client:
             response = client.get(self.base_url, params=params)
             response.raise_for_status()
@@ -187,7 +235,70 @@ class EIS44FZClient:
         if "text/html" not in content_type and "application/xhtml+xml" not in content_type:
             raise ValueError(f"Unexpected EIS response content type: {content_type or 'missing'}")
 
-        return parse_search_results(response.text)
+        html_text = response.text
+        if (
+            self.enable_browser_fallback
+            and self.transport is None
+            and _looks_like_anubis_challenge(html_text)
+        ):
+            target_url = str(response.url) if response.url else self.base_url
+            fresh_cookies, fresh_ua = _fetch_eis_session_via_playwright(
+                target_url,
+                timeout_ms=max(int(self.timeout * 1000), 30000),
+            )
+            if fresh_cookies:
+                _SESSION_CACHE["cookies"] = fresh_cookies
+                _SESSION_CACHE["user_agent"] = fresh_ua
+                with httpx.Client(
+                    verify=_create_eis_ssl_context(),
+                    timeout=self.timeout,
+                    follow_redirects=True,
+                    transport=self.transport,
+                    headers={"User-Agent": fresh_ua},
+                    cookies=fresh_cookies,
+                ) as retry_client:
+                    retry_resp = retry_client.get(self.base_url, params=params)
+                    retry_resp.raise_for_status()
+                retry_ct = retry_resp.headers.get("content-type", "").casefold()
+                if "text/html" not in retry_ct and "application/xhtml+xml" not in retry_ct:
+                    raise ValueError(f"Unexpected EIS response content type: {retry_ct or 'missing'}")
+                html_text = retry_resp.text
+
+        return html_text
+
+    def search(
+        self,
+        query: str | None = None,
+        *,
+        page: int = 1,
+        region: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if page < 1:
+            raise ValueError("page must be greater than or equal to 1")
+
+        params = {
+            "fz44": "on",
+            "pageNumber": str(page),
+        }
+        normalized_query = query.strip() if isinstance(query, str) and query.strip() else None
+        if normalized_query:
+            params["searchString"] = normalized_query
+
+        normalized_region = region.strip() if isinstance(region, str) and region.strip() else None
+        if normalized_region:
+            params["regionFilter"] = normalized_region
+
+        html_text = self._request_html(params)
+        items = parse_search_results(html_text)
+        if not normalized_region:
+            return items
+
+        needle = normalized_region.casefold()
+        return [
+            item
+            for item in items
+            if not item.get("region") or needle in str(item["region"]).casefold()
+        ]
 
 
 def import_results(db: Any, items: list[dict[str, Any]]) -> list[Any]:

@@ -79,6 +79,7 @@ class SearchQueryDB(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     query = Column(String(500), nullable=False, unique=True)
+    region = Column(String(200), nullable=True, index=True)
     enabled = Column(Boolean, nullable=False, default=True, index=True)
     created_at = Column(DateTime, nullable=False, default=utcnow_naive)
     updated_at = Column(DateTime, nullable=False, default=utcnow_naive, onupdate=utcnow_naive)
@@ -188,3 +189,15 @@ class LegalProvisionDB(Base):
     article_number = Column(String, nullable=False)
     title = Column(Text, nullable=True)
     text = Column(Text, nullable=False)
+
+
+def ensure_search_query_region_column(bind_engine) -> None:
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(bind_engine)
+    if not inspector.has_table("tender_search_queries"):
+        return
+    columns = {col["name"] for col in inspector.get_columns("tender_search_queries")}
+    if "region" not in columns:
+        with bind_engine.begin() as conn:
+            conn.execute(text("ALTER TABLE tender_search_queries ADD COLUMN region VARCHAR(200)"))
