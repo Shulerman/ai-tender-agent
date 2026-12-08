@@ -621,3 +621,73 @@ def test_discovery_queries_crud_and_runs_endpoint():
         assert r_after_del.json() == []
     finally:
         _teardown_e2e_env(db_path, engine, app)
+
+
+def test_discovery_active_search_and_run_details_mocked(monkeypatch):
+    from app.tenders import eis_44fz, eis_documents
+
+    mock_items = [
+        {
+            "tender_id": "EIS-MOCK-44-001",
+            "title": "Поставка абразивных кругов для нужд заказчика",
+            "source": "ЕИС, 44-ФЗ",
+            "url": "https://zakupki.gov.ru/epz/order/notice/ea20/view/common-info.html?regNumber=0100000000126000001",
+        }
+    ]
+
+    class _DummyClient:
+        def search(self, query: str, page: int = 1):
+            assert query == "абразивные круги"
+            assert page == 1
+            return mock_items
+
+    def _fake_import_results(db, items):
+        return [(item["tender_id"], "created") for item in items]
+
+    def _fake_collect_docs(db, items, saved):
+        return {
+            "documents_found": 0,
+            "documents_downloaded": 0,
+            "documents_failed": 0,
+            "documents_skipped": 0,
+            "tenders_document_collection_failed": 0,
+        }
+
+    monkeypatch.setattr(eis_44fz, "EIS44FZClient", _DummyClient)
+    monkeypatch.setattr(eis_44fz, "import_results", _fake_import_results)
+    monkeypatch.setattr(eis_documents, "collect_documents_for_discovered_tenders", _fake_collect_docs)
+
+    db_path, engine, _, app, _, client = _setup_e2e_env()
+    try:
+        r_create = client.post(
+            "/tenders/discovery/queries",
+            json={"query": "абразивные круги", "enabled": True},
+        )
+        assert r_create.status_code == 201
+
+        r_active = client.post("/tenders/discovery/eis-44fz/active")
+        assert r_active.status_code == 200
+        active_body = r_active.json()
+        run_id = active_body["run_id"]
+        assert active_body["status"] == "completed"
+        assert active_body["queries_processed"] == 1
+        assert active_body["found"] == 1
+        assert active_body["created"] == 1
+
+        r_runs = client.get("/tenders/discovery/runs")
+        assert r_runs.status_code == 200
+        runs_list = r_runs.json()
+        assert len(runs_list) == 1
+        assert runs_list[0]["id"] == run_id
+        assert runs_list[0]["status"] == "completed"
+
+        r_run_detail = client.get(f"/tenders/discovery/runs/{run_id}")
+        assert r_run_detail.status_code == 200
+        detail_body = r_run_detail.json()
+        assert detail_body["id"] == run_id
+        assert detail_body["status"] == "completed"
+        assert len(detail_body["queries"]) == 1
+        assert detail_body["queries"][0]["query"] == "абразивные круги"
+        assert detail_body["queries"][0]["status"] == "completed"
+    finally:
+        _teardown_e2e_env(db_path, engine, app)
