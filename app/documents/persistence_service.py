@@ -96,6 +96,10 @@ def save_document_with_chunks(
         db.add(document_record)
         db.flush()
 
+        db.query(DocumentChunkDB).filter(
+            DocumentChunkDB.document_id == document_record.id
+        ).delete(synchronize_session=False)
+
         chunks = [
             DocumentChunkDB(
                 document_id=document_record.id,
