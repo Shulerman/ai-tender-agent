@@ -285,7 +285,7 @@ def test_commercial_e2e_calculate_and_manual_proposal():
 
 
 def test_commercial_e2e_negative_proposal_cases():
-    # 1. Просроченный оффер в автоматическом режиме -> Неполное, issues не пуст, экспорты 409
+    # 1. Просроченный оффер -> Неполное, issues не пуст, экспорты 409
     db_path, engine, SessionLocal, app, m, client = _setup_e2e_env()
     try:
         db = SessionLocal()
@@ -399,6 +399,106 @@ def test_commercial_e2e_negative_proposal_cases():
             f"/commercial/analyses/{c_id}/matches/run",
             json={"tender_analysis_id": t_a_id},
         ).status_code == 200
+
+        r_prop = client.post(
+            f"/commercial/analyses/{c_id}/proposals",
+            json={"tender_analysis_id": t_a_id, "selection_mode": "automatic", "match_selections": {}},
+        )
+        assert r_prop.status_code == 200
+        body = r_prop.json()
+        assert body["status"] == "Неполное"
+        assert len(body["issues"]) > 0
+    finally:
+        _teardown_e2e_env(db_path, engine, app)
+
+    # 4. Недостаточный остаток оффера -> Неполное, issues не пуст
+    db_path, engine, SessionLocal, app, m, client = _setup_e2e_env()
+    try:
+        db = SessionLocal()
+        try:
+            c_id, t_a_id, _, offer_id = _seed_commercial_fixture(db, m, "QTY")
+            offer_row = db.get(m.SupplierOfferDB, offer_id)
+            offer_row.available_quantity = Decimal("2")
+            db.commit()
+        finally:
+            db.close()
+
+        assert client.post(
+            f"/commercial/analyses/{c_id}/matches/run",
+            json={"tender_analysis_id": t_a_id},
+        ).status_code == 200
+
+        db = SessionLocal()
+        try:
+            match_row = (
+                db.query(m.CommercialMatchDB)
+                .filter(m.CommercialMatchDB.analysis_id == c_id)
+                .first()
+            )
+            match_row.evidence_status = "Подтверждено"
+            db.add(
+                m.CommercialMatchEvidenceVerificationDB(
+                    commercial_match_id=match_row.id,
+                    verification_status="Подтверждено",
+                    verified_at=datetime.now(),
+                    verified_by="e2e-tester",
+                    basis="passport",
+                )
+            )
+            db.commit()
+        finally:
+            db.close()
+
+        r_prop = client.post(
+            f"/commercial/analyses/{c_id}/proposals",
+            json={"tender_analysis_id": t_a_id, "selection_mode": "automatic", "match_selections": {}},
+        )
+        assert r_prop.status_code == 200
+        body = r_prop.json()
+        assert body["status"] == "Неполное"
+        assert len(body["issues"]) > 0
+    finally:
+        _teardown_e2e_env(db_path, engine, app)
+
+    # 5. Нарушение срока поставки относительно ТЗ -> Неполное, issues не пуст
+    db_path, engine, SessionLocal, app, m, client = _setup_e2e_env()
+    try:
+        db = SessionLocal()
+        try:
+            c_id, t_a_id, _, offer_id = _seed_commercial_fixture(db, m, "DLV")
+            t_row = db.get(m.TenderAnalysisDB, t_a_id)
+            t_row.result_json = {"delivery_requirements": [{"delivery_time": "не более 2 рабочих дней", "delivery_days": 2}]}
+            offer_row = db.get(m.SupplierOfferDB, offer_id)
+            offer_row.delivery_time_days = 10
+            db.commit()
+        finally:
+            db.close()
+
+        assert client.post(
+            f"/commercial/analyses/{c_id}/matches/run",
+            json={"tender_analysis_id": t_a_id},
+        ).status_code == 200
+
+        db = SessionLocal()
+        try:
+            match_row = (
+                db.query(m.CommercialMatchDB)
+                .filter(m.CommercialMatchDB.analysis_id == c_id)
+                .first()
+            )
+            match_row.evidence_status = "Подтверждено"
+            db.add(
+                m.CommercialMatchEvidenceVerificationDB(
+                    commercial_match_id=match_row.id,
+                    verification_status="Подтверждено",
+                    verified_at=datetime.now(),
+                    verified_by="e2e-tester",
+                    basis="passport",
+                )
+            )
+            db.commit()
+        finally:
+            db.close()
 
         r_prop = client.post(
             f"/commercial/analyses/{c_id}/proposals",
