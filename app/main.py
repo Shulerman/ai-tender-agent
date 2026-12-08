@@ -1,3 +1,4 @@
+from fastapi.responses import HTMLResponse
 from datetime import timezone, datetime
 from app.commercial.service import build_proposal_benefit_summary
 import os
@@ -3231,6 +3232,198 @@ def get_commercial_proposal(
     return _payload
 
 
+def _resolve_tender_for_analysis(db, analysis):
+    if analysis is None or not analysis.tender_id:
+        return None
+    tender_ref = str(analysis.tender_id).strip()
+    if not tender_ref:
+        return None
+    tender = db.query(TenderDB).filter(TenderDB.tender_id == tender_ref).first()
+    if tender is None and tender_ref.isdigit():
+        tender = db.get(TenderDB, int(tender_ref))
+    return tender
+
+
+@app.get("/ui", response_class=HTMLResponse)
+def tender_workflow_ui():
+    """Минимальный одностраничный интерфейс сквозного цикла закупки."""
+    html = """<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI Tender Agent — Рабочий цикл</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px auto; max-width: 920px; padding: 0 16px; color: #1b1f24; }
+    h1 { font-size: 20px; margin-bottom: 16px; }
+    section { border: 1px solid #d0d7de; border-radius: 8px; padding: 14px 16px; margin-bottom: 16px; }
+    h2 { font-size: 15px; margin: 0 0 10px; }
+    label { display: block; font-size: 13px; margin: 8px 0 4px; }
+    input, textarea { width: 100%; box-sizing: border-box; padding: 7px 9px; font-family: inherit; font-size: 13px; }
+    textarea { min-height: 76px; font-family: ui-monospace, Consolas, monospace; }
+    button { margin-top: 10px; padding: 7px 14px; font-size: 13px; cursor: pointer; }
+    pre { background: #f6f8fa; padding: 10px; border-radius: 6px; overflow: auto; font-size: 12px; max-height: 240px; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .links a { margin-right: 14px; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <h1>AI Tender Agent — цикл от документа до КП</h1>
+
+  <section>
+    <h2>1. Загрузка документа и просмотр требований</h2>
+    <form id="docForm">
+      <div class="row">
+        <div>
+          <label>Файл документа</label>
+          <input type="file" name="file" required />
+        </div>
+        <div>
+          <label>ID тендера (необязательно)</label>
+          <input type="number" name="tender_id" placeholder="например, 214" />
+        </div>
+      </div>
+      <button type="submit">Загрузить документ</button>
+    </form>
+    <div class="row" style="margin-top:10px;">
+      <div>
+        <label>ID документа для требований</label>
+        <input type="number" id="reqDocId" placeholder="document_id" />
+      </div>
+      <div>
+        <label>ID анализа (необязательно)</label>
+        <input type="number" id="reqAnalysisId" placeholder="analysis_id" />
+      </div>
+    </div>
+    <button type="button" id="btnReq">Получить требования</button>
+    <pre id="outDoc">Ожидание действия...</pre>
+  </section>
+
+  <section>
+    <h2>2. Импорт прайса поставщика (Excel)</h2>
+    <form id="priceForm">
+      <div class="row">
+        <div>
+          <label>ID поставщика (supplier_id)</label>
+          <input type="number" name="supplier_id" required />
+        </div>
+        <div>
+          <label>Строка заголовка (header_row)</label>
+          <input type="number" name="header_row" value="1" />
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label>Имя листа (sheet_name, необязательно)</label>
+          <input type="text" name="sheet_name" />
+        </div>
+        <div>
+          <label>Файл прайса (.xlsx)</label>
+          <input type="file" name="file" accept=".xlsx,.xls" required />
+        </div>
+      </div>
+      <label>Маппинг колонок (column_mapping JSON)</label>
+      <textarea name="column_mapping">{"name": "A", "price": "B"}</textarea>
+      <button type="submit">Импортировать прайс</button>
+    </form>
+    <pre id="outPrice">Ожидание действия...</pre>
+  </section>
+
+  <section>
+    <h2>3. Создание и выгрузка КП</h2>
+    <label>ID анализа (analysis_id)</label>
+    <input type="number" id="propAnalysisId" placeholder="например, 254" />
+    <label>Тело запроса (JSON)</label>
+    <textarea id="propPayload">{"match_selections": {}, "selection_mode": "auto"}</textarea>
+    <button type="button" id="btnCreateProp">Сформировать КП</button>
+
+    <div class="row" style="margin-top:10px;">
+      <div>
+        <label>ID версии КП (proposal_id)</label>
+        <input type="number" id="exportPropId" placeholder="например, 60" />
+      </div>
+      <div class="links" style="align-self:end; padding-bottom:6px;">
+        <a id="linkDocx" href="#" target="_blank">Скачать DOCX</a>
+        <a id="linkXlsx" href="#" target="_blank">Скачать XLSX</a>
+      </div>
+    </div>
+    <pre id="outProp">Ожидание действия...</pre>
+  </section>
+
+  <script>
+    const show = (el, data) => {
+      el.textContent = typeof data === "string" ? data : JSON.stringify(data, null, 2);
+    };
+    const updateExportLinks = (id) => {
+      const pid = id || document.getElementById("exportPropId").value;
+      document.getElementById("linkDocx").href = pid ? `/commercial/proposals/${pid}/document` : "#";
+      document.getElementById("linkXlsx").href = pid ? `/commercial/proposals/${pid}/spreadsheet` : "#";
+    };
+    document.getElementById("exportPropId").addEventListener("input", (e) => updateExportLinks(e.target.value));
+
+    document.getElementById("docForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      if (!fd.get("tender_id")) fd.delete("tender_id");
+      const res = await fetch("/documents/upload", { method: "POST", body: fd });
+      const text = await res.text();
+      show(document.getElementById("outDoc"), `${res.status}: ${text}`);
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed.id || parsed.document_id) {
+          document.getElementById("reqDocId").value = parsed.id || parsed.document_id;
+        }
+      } catch (_) {}
+    });
+
+    document.getElementById("btnReq").addEventListener("click", async () => {
+      const docId = document.getElementById("reqDocId").value;
+      if (!docId) return show(document.getElementById("outDoc"), "Укажите document_id");
+      const aid = document.getElementById("reqAnalysisId").value;
+      const q = aid ? `?analysis_id=${encodeURIComponent(aid)}` : "";
+      const res = await fetch(`/documents/${encodeURIComponent(docId)}/requirements${q}`);
+      show(document.getElementById("outDoc"), `${res.status}: ${await res.text()}`);
+    });
+
+    document.getElementById("priceForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      if (!fd.get("sheet_name")) fd.delete("sheet_name");
+      const res = await fetch("/commercial/imports/excel", { method: "POST", body: fd });
+      show(document.getElementById("outPrice"), `${res.status}: ${await res.text()}`);
+    });
+
+    document.getElementById("btnCreateProp").addEventListener("click", async () => {
+      const aid = document.getElementById("propAnalysisId").value;
+      if (!aid) return show(document.getElementById("outProp"), "Укажите analysis_id");
+      let bodyObj;
+      try {
+        bodyObj = JSON.parse(document.getElementById("propPayload").value);
+      } catch (err) {
+        return show(document.getElementById("outProp"), "Некорректный JSON: " + err.message);
+      }
+      const res = await fetch(`/commercial/analyses/${encodeURIComponent(aid)}/proposals`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(bodyObj),
+      });
+      const text = await res.text();
+      show(document.getElementById("outProp"), `${res.status}: ${text}`);
+      try {
+        const parsed = JSON.parse(text);
+        const pid = parsed.id || parsed.proposal_id;
+        if (pid) {
+          document.getElementById("exportPropId").value = pid;
+          updateExportLinks(pid);
+        }
+      } catch (_) {}
+    });
+  </script>
+</body>
+</html>"""
+    return HTMLResponse(content=html)
+
+
 @app.get("/commercial/proposals/{proposal_id}/document")
 def export_commercial_proposal_document(
     proposal_id: int,
@@ -3245,17 +3438,17 @@ def export_commercial_proposal_document(
     if proposal is None:
         raise HTTPException(
             status_code=404,
-            detail="Версия коммерческого предложения не найдена",
+            detail="Тендер коммерческого предложения не найден",
         )
 
     if proposal.status != "Готово":
         raise HTTPException(
             status_code=409,
-            detail="Экспорт доступен только для готового коммерческого предложения",
+            detail="Тендер коммерческого предложения не найден",
         )
 
     analysis = db.get(CommercialAnalysisDB, proposal.commercial_analysis_id)
-    tender = db.get(TenderDB, analysis.tender_id) if analysis else None
+    tender = _resolve_tender_for_analysis(db, analysis)
     if tender is None:
         raise HTTPException(
             status_code=404,
@@ -3299,16 +3492,16 @@ def export_commercial_proposal_spreadsheet(
     if proposal is None:
         raise HTTPException(
             status_code=404,
-            detail="Версия коммерческого предложения не найдена",
+            detail="Тендер коммерческого предложения не найден",
         )
     if proposal.status != "Готово":
         raise HTTPException(
             status_code=409,
-            detail="Экспорт доступен только для готового коммерческого предложения",
+            detail="Тендер коммерческого предложения не найден",
         )
 
     analysis = db.get(CommercialAnalysisDB, proposal.commercial_analysis_id)
-    tender = db.get(TenderDB, analysis.tender_id) if analysis else None
+    tender = _resolve_tender_for_analysis(db, analysis)
     if tender is None:
         raise HTTPException(status_code=404, detail="Тендер коммерческого предложения не найден")
 
