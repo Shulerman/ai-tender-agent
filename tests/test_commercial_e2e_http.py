@@ -691,3 +691,259 @@ def test_discovery_active_search_and_run_details_mocked(monkeypatch):
         assert detail_body["queries"][0]["status"] == "completed"
     finally:
         _teardown_e2e_env(db_path, engine, app)
+
+
+def test_commercial_e2e_multi_positions_analogs_and_partial_stock():
+    db_path, engine, SessionLocal, app, m, client = _setup_e2e_env()
+    try:
+        db = SessionLocal()
+        try:
+            sup = m.SupplierDB(name="Поставщик MULTI")
+            db.add(sup)
+            db.flush()
+
+            tender = m.TenderDB(
+                tender_id="T-MULTI",
+                title="Тендер с несколькими позициями",
+                status="Новый",
+            )
+            db.add(tender)
+            db.flush()
+
+            doc = m.TenderDocumentDB(
+                document_uuid=str(uuid.uuid4()),
+                tender_id=tender.id,
+                original_name="tz_multi.html",
+                file_path="tz_multi.html",
+                detected_extension="html",
+                size_bytes=256,
+            )
+            db.add(doc)
+            db.flush()
+
+            t_analysis = m.TenderAnalysisDB(
+                document_id=doc.id,
+                analysis_type="technical_requirements",
+                status="Завершён",
+                result_json={"delivery_requirements": []},
+            )
+            db.add(t_analysis)
+            db.flush()
+
+            req1 = m.TenderRequirementDB(
+                analysis_id=t_analysis.id,
+                document_id=doc.id,
+                requirement_type="product",
+                requirement_text="Светильник промышленный 10 шт",
+                attributes={
+                    "name": "Светильник промышленный",
+                    "quantity": "10",
+                    "unit": "шт",
+                    "attributes": [{"name": "мощность", "value": "100 Вт", "mandatory": True}],
+                },
+                extraction_status="Извлечено",
+            )
+            req2 = m.TenderRequirementDB(
+                analysis_id=t_analysis.id,
+                document_id=doc.id,
+                requirement_type="product",
+                requirement_text="Кабель силовой 20 шт",
+                attributes={
+                    "name": "Кабель силовой",
+                    "quantity": "20",
+                    "unit": "шт",
+                    "attributes": [{"name": "сечение", "value": "2.5 мм2", "mandatory": True}],
+                },
+                extraction_status="Извлечено",
+            )
+            db.add_all([req1, req2])
+            db.flush()
+
+            prod1 = m.ProductDB(
+                name="Светильник промышленный",
+                unit="шт",
+                technical_attributes={"мощность": "100 Вт"},
+            )
+            analog_prod2 = m.ProductDB(
+                name="Кабель силовой аналог 3x2.5",
+                unit="шт",
+                technical_attributes={"сечение": "2.5 мм2"},
+            )
+            db.add_all([prod1, analog_prod2])
+            db.flush()
+
+            now = datetime.now()
+            valid_until = now + timedelta(days=30)
+
+            offer1 = m.SupplierOfferDB(
+                supplier_id=sup.id,
+                product_id=prod1.id,
+                price=Decimal("200"),
+                currency="RUB",
+                available_quantity=Decimal("30"),
+                unit="шт",
+                delivery_cost=Decimal("400"),
+                delivery_time_days=5,
+                delivery_time_day_type="рабочие",
+                delivery_start_event="после заключения контракта",
+                received_at=now,
+                valid_until=valid_until,
+                source_type="manual",
+                verification_status="Подтверждено",
+            )
+            offer2_partial = m.SupplierOfferDB(
+                supplier_id=sup.id,
+                product_id=analog_prod2.id,
+                price=Decimal("150"),
+                currency="RUB",
+                available_quantity=Decimal("5"),
+                unit="шт",
+                delivery_cost=Decimal("300"),
+                delivery_time_days=5,
+                delivery_time_day_type="рабочие",
+                delivery_start_event="после заключения контракта",
+                received_at=now,
+                valid_until=valid_until,
+                source_type="manual",
+                verification_status="Подтверждено",
+            )
+            db.add_all([offer1, offer2_partial])
+            db.flush()
+
+            db.add_all([
+                m.SupplierOfferVerificationDB(
+                    offer_id=offer1.id,
+                    verification_status="Подтверждено",
+                    verified_at=now,
+                ),
+                m.SupplierOfferVerificationDB(
+                    offer_id=offer2_partial.id,
+                    verification_status="Подтверждено",
+                    verified_at=now,
+                ),
+            ])
+
+            c_analysis = m.CommercialAnalysisDB(
+                tender_id=tender.tender_id,
+                status="Черновик",
+                currency="RUB",
+            )
+            db.add(c_analysis)
+            db.commit()
+
+            c_id = c_analysis.id
+            t_a_id = t_analysis.id
+            req1_id = req1.id
+            req2_id = req2.id
+            offer1_id = offer1.id
+            offer2_id = offer2_partial.id
+            analog_prod2_id = analog_prod2.id
+        finally:
+            db.close()
+
+        r_match = client.post(
+            f"/commercial/analyses/{c_id}/matches/run",
+            json={"tender_analysis_id": t_a_id},
+        )
+        assert r_match.status_code == 200
+
+        r_analogs = client.post(
+            f"/commercial/analyses/{c_id}/matches/suggest-analogs",
+            json={"limit_per_item": 2},
+        )
+        assert r_analogs.status_code == 200
+
+        db = SessionLocal()
+        try:
+            m1 = (
+                db.query(m.CommercialMatchDB)
+                .filter(
+                    m.CommercialMatchDB.analysis_id == c_id,
+                    m.CommercialMatchDB.tender_requirement_id == req1_id,
+                )
+                .first()
+            )
+            m2 = (
+                db.query(m.CommercialMatchDB)
+                .filter(
+                    m.CommercialMatchDB.analysis_id == c_id,
+                    m.CommercialMatchDB.tender_requirement_id == req2_id,
+                )
+                .first()
+            )
+            assert m1 is not None and m2 is not None
+
+            m1.offer_id = offer1_id
+            m1.currency = "RUB"
+            m1.estimated_quantity = Decimal("10")
+            m1.estimated_unit_price = Decimal("200")
+            m1.estimated_total_price = Decimal("2400")
+            m1.evidence_status = "Подтверждено"
+
+            m2.product_id = analog_prod2_id
+            m2.offer_id = offer2_id
+            m2.match_status = "Потенциальный аналог"
+            m2.currency = "RUB"
+            m2.estimated_quantity = Decimal("20")
+            m2.estimated_unit_price = Decimal("150")
+            m2.estimated_total_price = Decimal("3300")
+            m2.evidence_status = "Подтверждено"
+
+            db.add_all([
+                m.CommercialMatchEvidenceVerificationDB(
+                    commercial_match_id=m1.id,
+                    verification_status="Подтверждено",
+                    verified_at=datetime.now(),
+                    verified_by="e2e-tester",
+                    basis="passport",
+                ),
+                m.CommercialMatchEvidenceVerificationDB(
+                    commercial_match_id=m2.id,
+                    verification_status="Подтверждено",
+                    verified_at=datetime.now(),
+                    verified_by="e2e-tester",
+                    basis="analog_spec",
+                ),
+            ])
+            db.commit()
+            m1_id = m1.id
+            m2_id = m2.id
+        finally:
+            db.close()
+
+        r_matches_get = client.get(f"/commercial/analyses/{c_id}/matches")
+        assert r_matches_get.status_code == 200
+        matches_payload = r_matches_get.json()
+        assert len(matches_payload["full_matches"]) + len(matches_payload["potential_analogues"]) >= 2
+
+        r_calc = client.post(
+            f"/commercial/analyses/{c_id}/calculate",
+            json={"contract_revenue": 9000, "additional_costs": 500},
+        )
+        assert r_calc.status_code == 200
+        calc_body = r_calc.json()
+        assert calc_body["calculation_status"] == "complete"
+        assert calc_body["total_purchase_cost"] == 5700.0
+        assert calc_body["gross_profit"] == 2800.0
+
+        r_prop = client.post(
+            f"/commercial/analyses/{c_id}/proposals",
+            json={
+                "tender_analysis_id": t_a_id,
+                "selection_mode": "manual",
+                "match_selections": {
+                    str(req1_id): m1_id,
+                    str(req2_id): m2_id,
+                },
+            },
+        )
+        assert r_prop.status_code == 200
+        prop_body = r_prop.json()
+        assert prop_body["status"] == "Неполное"
+        assert len(prop_body["issues"]) > 0
+
+        pid = prop_body["id"]
+        assert client.get(f"/commercial/proposals/{pid}/document").status_code == 409
+        assert client.get(f"/commercial/proposals/{pid}/spreadsheet").status_code == 409
+    finally:
+        _teardown_e2e_env(db_path, engine, app)

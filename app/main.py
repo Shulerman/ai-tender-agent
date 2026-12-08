@@ -1331,7 +1331,7 @@ def suggest_catalog_analogs_for_analysis(
     db: Session = Depends(get_db),
 ):
     """Подбирает потенциальные аналоги из каталога для незакрытых позиций анализа без конфликта обязательных характеристик."""
-    from app.database import TenderRequirementDB
+    from app.documents.models import TenderRequirementDB
     from app.commercial.matcher import compare_product_to_requirement
 
     body = payload if isinstance(payload, dict) else {}
