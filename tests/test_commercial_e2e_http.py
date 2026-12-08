@@ -579,3 +579,45 @@ def test_commercial_e2e_full_pipeline_and_read_endpoints():
         assert client.get(f"/commercial/proposals/{pid}/spreadsheet").status_code == 200
     finally:
         _teardown_e2e_env(db_path, engine, app)
+
+
+def test_discovery_queries_crud_and_runs_endpoint():
+    db_path, engine, _, app, _, client = _setup_e2e_env()
+    try:
+        r_init = client.get("/tenders/discovery/queries")
+        assert r_init.status_code == 200
+        assert r_init.json() == []
+
+        r_create = client.post(
+            "/tenders/discovery/queries",
+            json={"query": "абразивные круги", "enabled": True},
+        )
+        assert r_create.status_code == 201
+        created = r_create.json()
+        qid = created["id"]
+        assert created["query"] == "абразивные круги"
+        assert created["enabled"] is True
+
+        r_list = client.get("/tenders/discovery/queries")
+        assert r_list.status_code == 200
+        assert len(r_list.json()) == 1
+
+        r_patch = client.patch(
+            f"/tenders/discovery/queries/{qid}",
+            json={"enabled": False},
+        )
+        assert r_patch.status_code == 200
+        assert r_patch.json()["enabled"] is False
+
+        r_runs = client.get("/tenders/discovery/runs")
+        assert r_runs.status_code == 200
+        assert r_runs.json() == []
+
+        r_del = client.delete(f"/tenders/discovery/queries/{qid}")
+        assert r_del.status_code == 200
+
+        r_after_del = client.get("/tenders/discovery/queries")
+        assert r_after_del.status_code == 200
+        assert r_after_del.json() == []
+    finally:
+        _teardown_e2e_env(db_path, engine, app)
