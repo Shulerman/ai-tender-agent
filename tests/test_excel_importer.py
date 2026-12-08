@@ -448,3 +448,31 @@ def test_unknown_delivery_day_type_is_rejected():
         with pytest.raises(ValueError, match="Неизвестный тип дней"):
             _normalize_delivery_day_type(invalid)
 
+
+def test_parse_price_list_day_type_explicit_unspecified_and_invalid_row(tmp_path):
+    from openpyxl import Workbook
+    from app.commercial.excel_importer import parse_price_list
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Прайс"
+    ws.append(["Наименование", "Цена", "Тип дней"])
+    ws.append(["Товар А", 100, "не указано"])
+    ws.append(["Товар Б", 200, "условные дни"])
+
+    file_path = tmp_path / "price_day_type.xlsx"
+    wb.save(file_path)
+
+    result = parse_price_list(
+        file_path,
+        {"name": 1, "price": 2, "delivery_time_day_type": 3},
+        sheet_name="Прайс",
+        header_row=1,
+    )
+
+    assert len(result["items"]) == 1
+    assert result["items"][0]["source_name"] == "Товар А"
+    assert result["items"][0]["delivery_time_day_type"] == "не указано"
+    assert len(result["errors"]) == 1
+    assert result["errors"][0]["source_row"] == 3
+    assert "Неизвестный тип дней" in result["errors"][0]["error"]

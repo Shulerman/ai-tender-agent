@@ -89,9 +89,7 @@ def test_create_proposal_api_keeps_unselected_requirement(client, db):
     ],
 )
 def test_create_proposal_api_rejects_invalid_payload(client, db, payload):
-    _, analysis, _, _ = __import__(
-        "test_commercial_matcher_api"
-    ).create_scenario(db)
+    _, analysis, _, _ = __import__("tests.test_commercial_matcher_api", fromlist=["create_scenario"]).create_scenario(db)
 
     response = client.post(
         f"/commercial/analyses/{analysis.id}/proposals",
