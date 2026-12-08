@@ -510,3 +510,72 @@ def test_commercial_e2e_negative_proposal_cases():
         assert len(body["issues"]) > 0
     finally:
         _teardown_e2e_env(db_path, engine, app)
+
+
+def test_commercial_e2e_full_pipeline_and_read_endpoints():
+    db_path, engine, SessionLocal, app, m, client = _setup_e2e_env()
+    try:
+        db = SessionLocal()
+        try:
+            c_id, t_a_id, _, offer_id = _seed_commercial_fixture(db, m, "PIPE")
+            tender_code = "T-PIPE"
+        finally:
+            db.close()
+
+        r_runs_post = client.post(
+            f"/commercial/analyses/{c_id}/matches/run",
+            json={"tender_analysis_id": t_a_id},
+        )
+        assert r_runs_post.status_code == 200
+
+        db = SessionLocal()
+        try:
+            match_row = (
+                db.query(m.CommercialMatchDB)
+                .filter(m.CommercialMatchDB.analysis_id == c_id)
+                .first()
+            )
+            assert match_row is not None
+            match_row.offer_id = offer_id
+            match_row.estimated_quantity = Decimal("10")
+            match_row.estimated_unit_price = Decimal("100")
+            match_row.estimated_total_price = Decimal("1500")
+            match_row.evidence_status = "Подтверждено"
+            db.add(
+                m.CommercialMatchEvidenceVerificationDB(
+                    commercial_match_id=match_row.id,
+                    verification_status="Подтверждено",
+                    verified_at=datetime.now(),
+                    verified_by="e2e-tester",
+                    basis="passport",
+                )
+            )
+            db.commit()
+        finally:
+            db.close()
+
+        r_calc = client.post(
+            f"/commercial/analyses/{c_id}/calculate",
+            json={"contract_revenue": 2500, "additional_costs": 200},
+        )
+        assert r_calc.status_code == 200
+        assert r_calc.json()["calculation_status"] == "complete"
+
+        r_prop = client.post(
+            f"/commercial/analyses/{c_id}/proposals",
+            json={"tender_analysis_id": t_a_id, "selection_mode": "automatic", "match_selections": {}},
+        )
+        assert r_prop.status_code == 200
+        prop_body = r_prop.json()
+        assert prop_body["status"] == "Готово"
+        pid = prop_body["id"]
+
+        assert client.get(f"/tenders/{tender_code}/summary").status_code == 200
+        assert client.get(f"/commercial/analyses/{c_id}/match-runs").status_code == 200
+        assert client.get(f"/commercial/analyses/{c_id}/matches").status_code == 200
+        assert client.get(f"/commercial/analyses/{c_id}/proposals").status_code == 200
+        assert client.get(f"/commercial/proposals/{pid}").status_code == 200
+        assert client.get(f"/commercial/proposals/{pid}/document").status_code == 200
+        assert client.get(f"/commercial/proposals/{pid}/spreadsheet").status_code == 200
+    finally:
+        _teardown_e2e_env(db_path, engine, app)
