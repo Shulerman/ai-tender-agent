@@ -203,7 +203,46 @@ def test_collect_tender_documents_playwright_fallback(monkeypatch, tmp_path):
             )
         return httpx.Response(404)
 
+    docs_dir = tmp_path / "documents"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(docs_mod, "EIS_DOCUMENTS_DIR", docs_dir)
     monkeypatch.setattr(docs_mod, "_create_eis_ssl_context", lambda: False)
+    def _cleanup_registry_records() -> None:
+        try:
+            eis_docs = (
+                db.query(EISTenderDocumentDB)
+                .filter_by(tender_registry_number="0173100007026000001")
+                .all()
+            )
+            doc_ids = [d.id for d in eis_docs]
+            if doc_ids:
+                versions = (
+                    db.query(EISTenderDocumentVersionDB)
+                    .filter(EISTenderDocumentVersionDB.eis_document_id.in_(doc_ids))
+                    .all()
+                )
+                for v in versions:
+                    if v.file_path:
+                        p = Path(v.file_path)
+                        if p.is_file() and "data" in p.parts and "documents" in p.parts:
+                            p.unlink(missing_ok=True)
+                tender_doc_ids = [
+                    v.tender_document_id for v in versions if v.tender_document_id is not None
+                ]
+                db.query(EISTenderDocumentVersionDB).filter(
+                    EISTenderDocumentVersionDB.eis_document_id.in_(doc_ids)
+                ).delete(synchronize_session=False)
+                db.query(EISTenderDocumentDB).filter(
+                    EISTenderDocumentDB.id.in_(doc_ids)
+                ).delete(synchronize_session=False)
+                if tender_doc_ids:
+                    db.query(TenderDocumentDB).filter(
+                        TenderDocumentDB.id.in_(tender_doc_ids)
+                    ).delete(synchronize_session=False)
+                db.commit()
+        except Exception:
+            db.rollback()
+    _cleanup_registry_records()
     monkeypatch.setattr(
         docs_mod,
         "fetch_session_via_playwright",
@@ -233,5 +272,6 @@ def test_collect_tender_documents_playwright_fallback(monkeypatch, tmp_path):
         assert cached_cookies == {"eis_sid": "solved_eis"}
         assert cached_ua == "UA-EIS-PW"
     finally:
+        _cleanup_registry_records()
         db.close()
         clear_session_cache()
