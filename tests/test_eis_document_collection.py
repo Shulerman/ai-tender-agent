@@ -203,46 +203,30 @@ def test_collect_tender_documents_playwright_fallback(monkeypatch, tmp_path):
             )
         return httpx.Response(404)
 
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    import app.database as db_mod
+    import app.documents.models as doc_models
+
+    test_db_path = tmp_path / "eis_fallback.db"
+    test_engine = create_engine(
+        f"sqlite:///{test_db_path.as_posix()}",
+        connect_args={"check_same_thread": False},
+    )
+    base_cls = getattr(db_mod, "Base", None) or getattr(doc_models, "Base", None)
+    assert base_cls is not None, "Declarative Base not found"
+    base_cls.metadata.create_all(bind=test_engine)
+    TestingSessionLocal = sessionmaker(bind=test_engine, autoflush=False, autocommit=False)
+    monkeypatch.setattr(db_mod, "engine", test_engine, raising=False)
+    monkeypatch.setattr(db_mod, "SessionLocal", TestingSessionLocal, raising=False)
+    monkeypatch.setattr(docs_mod, "SessionLocal", TestingSessionLocal, raising=False)
+    db.close()
+    db = TestingSessionLocal()
+
     docs_dir = tmp_path / "documents"
     docs_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(docs_mod, "EIS_DOCUMENTS_DIR", docs_dir)
     monkeypatch.setattr(docs_mod, "_create_eis_ssl_context", lambda: False)
-    def _cleanup_registry_records() -> None:
-        try:
-            eis_docs = (
-                db.query(EISTenderDocumentDB)
-                .filter_by(tender_registry_number="0173100007026000001")
-                .all()
-            )
-            doc_ids = [d.id for d in eis_docs]
-            if doc_ids:
-                versions = (
-                    db.query(EISTenderDocumentVersionDB)
-                    .filter(EISTenderDocumentVersionDB.eis_document_id.in_(doc_ids))
-                    .all()
-                )
-                for v in versions:
-                    if v.file_path:
-                        p = Path(v.file_path)
-                        if p.is_file() and "data" in p.parts and "documents" in p.parts:
-                            p.unlink(missing_ok=True)
-                tender_doc_ids = [
-                    v.tender_document_id for v in versions if v.tender_document_id is not None
-                ]
-                db.query(EISTenderDocumentVersionDB).filter(
-                    EISTenderDocumentVersionDB.eis_document_id.in_(doc_ids)
-                ).delete(synchronize_session=False)
-                db.query(EISTenderDocumentDB).filter(
-                    EISTenderDocumentDB.id.in_(doc_ids)
-                ).delete(synchronize_session=False)
-                if tender_doc_ids:
-                    db.query(TenderDocumentDB).filter(
-                        TenderDocumentDB.id.in_(tender_doc_ids)
-                    ).delete(synchronize_session=False)
-                db.commit()
-        except Exception:
-            db.rollback()
-    _cleanup_registry_records()
     monkeypatch.setattr(
         docs_mod,
         "fetch_session_via_playwright",
@@ -272,6 +256,6 @@ def test_collect_tender_documents_playwright_fallback(monkeypatch, tmp_path):
         assert cached_cookies == {"eis_sid": "solved_eis"}
         assert cached_ua == "UA-EIS-PW"
     finally:
-        _cleanup_registry_records()
         db.close()
+        test_engine.dispose()
         clear_session_cache()
