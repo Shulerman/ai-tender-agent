@@ -993,6 +993,158 @@ def create_commercial_match(db: Session, match_data: dict):
         raise
 
 
+
+def select_best_supplier_offer_for_match(
+    db: Session,
+    match: CommercialMatchDB,
+    require_verified: bool = False,
+):
+    """Выбирает лучшее актуальное предложение среди всех поставщиков для сопоставления."""
+    if match.product_id is None or match.estimated_quantity is None:
+        return None
+
+    try:
+        qty = Decimal(str(match.estimated_quantity))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+
+    if not qty.is_finite() or qty <= 0:
+        return None
+
+    try:
+        comparison = compare_supplier_offers(
+            db=db,
+            product_id=match.product_id,
+            required_quantity=qty,
+        )
+    except ValueError:
+        return None
+    ranked = comparison.get("ranked_offers", [])
+    if not ranked:
+        return None
+
+    if require_verified:
+        candidates = [
+            item for item in ranked
+            if item.get("verification_status") == "Подтверждено"
+        ]
+    else:
+        verified = [
+            item for item in ranked
+            if item.get("verification_status") == "Подтверждено"
+        ]
+        candidates = verified if verified else ranked
+
+    if not candidates:
+        return None
+
+    best = candidates[0]
+    best_offer = best["offer"]
+    unit_price = best["normalized_unit_price"].quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    total_price = best["landed_total"].quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+
+    match.offer_id = best_offer.id
+    match.estimated_unit_price = unit_price
+    match.estimated_total_price = total_price
+    match.currency = "RUB"
+
+    backup_suppliers = [
+        {
+            "offer_id": item["offer"].id,
+            "supplier_id": item["offer"].supplier_id,
+            "supplier_name": item["supplier"].name if item.get("supplier") else None,
+            "landed_total": str(
+                item["landed_total"].quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            ),
+            "delivery_time_days": item["offer"].delivery_time_days,
+            "verification_status": item["verification_status"],
+        }
+        for item in candidates[1:4]
+    ]
+
+    return {
+        "selected": best,
+        "alternatives": backup_suppliers,
+        "total_ranked_suppliers": len(ranked),
+    }
+
+
+def auto_select_offers_for_analysis(
+    db: Session,
+    analysis_id: int,
+    run_id: int = None,
+    require_verified: bool = False,
+    overwrite_existing: bool = True,
+):
+    """Автоматически подбирает лучшие предложения среди N поставщиков для всех сопоставлений анализа."""
+    analysis = db.get(CommercialAnalysisDB, analysis_id)
+    if analysis is None:
+        raise ValueError("Коммерческий анализ не найден")
+
+    query = db.query(CommercialMatchDB).filter(
+        CommercialMatchDB.analysis_id == analysis_id
+    )
+    if run_id is not None:
+        run = db.get(CommercialMatchRunDB, run_id)
+        if run is None or run.commercial_analysis_id != analysis_id:
+            raise ValueError("Запуск сопоставления не найден для указанного анализа")
+        query = query.filter(CommercialMatchDB.match_run_id == run_id)
+
+    matches = query.order_by(CommercialMatchDB.id.asc()).all()
+    selected_count = 0
+    skipped_count = 0
+    details = []
+
+    for match in matches:
+        if not overwrite_existing and match.offer_id is not None:
+            skipped_count += 1
+            continue
+
+        pick = select_best_supplier_offer_for_match(
+            db=db,
+            match=match,
+            require_verified=require_verified,
+        )
+        if pick is None:
+            skipped_count += 1
+            details.append({
+                "match_id": match.id,
+                "product_id": match.product_id,
+                "status": "no_eligible_offer",
+            })
+            continue
+
+        selected_count += 1
+        best_offer = pick["selected"]["offer"]
+        best_supplier = pick["selected"].get("supplier")
+        details.append({
+            "match_id": match.id,
+            "product_id": match.product_id,
+            "status": "selected",
+            "offer_id": best_offer.id,
+            "supplier_id": best_offer.supplier_id,
+            "supplier_name": best_supplier.name if best_supplier else None,
+            "estimated_unit_price": float(match.estimated_unit_price),
+            "estimated_total_price": float(match.estimated_total_price),
+            "total_ranked_suppliers": pick["total_ranked_suppliers"],
+            "alternatives": pick["alternatives"],
+        })
+
+    db.commit()
+    return {
+        "analysis_id": analysis_id,
+        "run_id": run_id,
+        "total_matches": len(matches),
+        "selected_count": selected_count,
+        "skipped_count": skipped_count,
+        "items": details,
+    }
+
+
 def get_commercial_matches(db: Session, analysis_id: int):
     """Возвращает все сопоставления для конкретного анализа."""
 
@@ -1188,6 +1340,16 @@ def run_commercial_matcher(
                 )
 
                 db.add(match)
+                db.flush()
+                auto_pick = select_best_supplier_offer_for_match(
+                    db=db,
+                    match=match,
+                    require_verified=False,
+                )
+                if auto_pick is not None:
+                    statistics["offers_auto_selected"] = (
+                        statistics.get("offers_auto_selected", 0) + 1
+                    )
                 statistics["matches_created"] += 1
 
                 if result["match_status"] == "Полное соответствие":

@@ -23,6 +23,13 @@ from app.documents.models import (
 )
 from app.documents.persistence_service import save_document_with_chunks
 from app.tenders.eis_44fz import _create_eis_ssl_context
+from app.tenders.browser_session import (
+    DEFAULT_BROWSER_UA,
+    fetch_session_via_playwright,
+    get_cached_session,
+    looks_like_bot_challenge,
+    store_cached_session,
+)
 
 
 EIS_DOCUMENTS_DIR = Path("data/documents")
@@ -414,23 +421,49 @@ def collect_tender_documents(
     card_url: str,
     timeout: float = 30.0,
     transport: httpx.BaseTransport | None = None,
+    enable_browser_fallback: bool = True,
 ) -> dict[str, int]:
     """Collect source documents and immutable revision records for one tender."""
     metrics = {"documents_found": 0, "documents_downloaded": 0, "documents_failed": 0, "documents_skipped": 0}
     page_url = documents_page_url(card_url)
+
+    cookies, user_agent = get_cached_session("eis_44fz")
+    active_ua = user_agent or DEFAULT_BROWSER_UA
 
     with httpx.Client(
         verify=_create_eis_ssl_context(),
         timeout=timeout,
         follow_redirects=True,
         transport=transport,
-        headers={"User-Agent": "AI-Tender-Agent/1.0"},
+        headers={"User-Agent": active_ua},
+        cookies=cookies or None,
     ) as client:
         page_response = client.get(page_url)
         page_response.raise_for_status()
         content_type = page_response.headers.get("content-type", "").casefold()
         if "text/html" not in content_type and "application/xhtml+xml" not in content_type:
             raise ValueError(f"Неожиданный тип страницы документов ЕИС: {content_type or 'не указан'}")
+
+        if (
+            enable_browser_fallback
+            and transport is None
+            and looks_like_bot_challenge(page_response.text)
+        ):
+            fresh_cookies, fresh_ua = fetch_session_via_playwright(
+                str(page_response.url) if page_response.url else page_url,
+                timeout_ms=max(int(timeout * 1000), 30000),
+                user_agent=active_ua,
+            )
+            if fresh_cookies:
+                store_cached_session(fresh_cookies, fresh_ua, scope="eis_44fz")
+                client.cookies.update(fresh_cookies)
+                client.headers["User-Agent"] = fresh_ua or active_ua
+                page_response = client.get(page_url)
+                page_response.raise_for_status()
+                content_type = page_response.headers.get("content-type", "").casefold()
+                if "text/html" not in content_type and "application/xhtml+xml" not in content_type:
+                    raise ValueError(f"Неожиданный тип страницы документов ЕИС: {content_type or 'не указан'}")
+
         attachments = parse_eis_documents_page(page_response.text, str(page_response.url))
 
         metrics["documents_found"] = len(attachments)

@@ -164,3 +164,74 @@ def test_same_content_hash_can_be_recorded_for_distinct_source_versions(
         eis_document_id=document.id,
         content_hash=digest,
     ).count() == 2
+
+def test_collect_tender_documents_playwright_fallback(monkeypatch, tmp_path):
+    import httpx
+    from app.database import SessionLocal
+    from app.tenders import eis_documents as docs_mod
+    from app.tenders.browser_session import clear_session_cache, get_cached_session
+
+    clear_session_cache()
+    db = SessionLocal()
+    attempts = {"page": 0}
+    card_url = "https://zakupki.gov.ru/epz/order/notice/ea20/view/common-info.html?regNumber=0173100007026000001"
+    docs_url = docs_mod.documents_page_url(card_url)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == docs_url:
+            attempts["page"] += 1
+            if attempts["page"] == 1:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/html; charset=utf-8"},
+                    text="<html><body>Проверяем, что вы не робот</body></html>",
+                )
+            assert "eis_sid=solved_eis" in request.headers.get("cookie", "")
+            html = (
+                '<html><body><div class="notice-documents">'
+                '<a href="https://zakupki.gov.ru/44fz/filestore/public/download/file.html?uid=777">'
+                "ТЗ_закупки.pdf</a>"
+                "</div></body></html>"
+            )
+            return httpx.Response(200, headers={"content-type": "text/html; charset=utf-8"}, text=html)
+        if "/file.html" in url:
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/pdf"},
+                content=b"%PDF-1.4 fake document content",
+            )
+        return httpx.Response(404)
+
+    monkeypatch.setattr(docs_mod, "_create_eis_ssl_context", lambda: False)
+    monkeypatch.setattr(
+        docs_mod,
+        "fetch_session_via_playwright",
+        lambda target_url, **kwargs: ({"eis_sid": "solved_eis"}, "UA-EIS-PW"),
+    )
+
+    real_client_cls = httpx.Client
+
+    class _PatchedClient(real_client_cls):
+        def __init__(self, *args, **kwargs):
+            kwargs["transport"] = httpx.MockTransport(handler)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(docs_mod.httpx, "Client", _PatchedClient)
+
+    try:
+        metrics = docs_mod.collect_tender_documents(
+            db,
+            tender_id=None,
+            tender_registry_number="0173100007026000001",
+            card_url=card_url,
+            enable_browser_fallback=True,
+        )
+        assert metrics["documents_found"] >= 1
+        assert metrics["documents_downloaded"] >= 1
+        cached_cookies, cached_ua = get_cached_session("eis_44fz")
+        assert cached_cookies == {"eis_sid": "solved_eis"}
+        assert cached_ua == "UA-EIS-PW"
+    finally:
+        db.close()
+        clear_session_cache()

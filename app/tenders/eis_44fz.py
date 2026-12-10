@@ -145,56 +145,39 @@ def parse_search_results(source: str | bytes) -> list[dict[str, Any]]:
     return results
 
 
-_DEFAULT_BROWSER_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+from app.tenders.browser_session import (
+    DEFAULT_BROWSER_UA,
+    fetch_session_via_playwright,
+    get_cached_session,
+    looks_like_bot_challenge,
+    store_cached_session,
 )
+
+_DEFAULT_BROWSER_UA = DEFAULT_BROWSER_UA
 _SESSION_CACHE: dict[str, Any] = {
     "cookies": {},
     "user_agent": _DEFAULT_BROWSER_UA,
 }
 
+_EIS_READY_EXPRESSION = """() => {
+    const hasBlocks = document.querySelectorAll('.search-registry-entry-block').length > 0;
+    const noAnubis = !document.getElementById('anubis_challenge');
+    return hasBlocks || (noAnubis && document.readyState === 'complete');
+}"""
+
 
 def _looks_like_anubis_challenge(html_text: str) -> bool:
-    if not html_text:
-        return False
-    return "anubis_challenge" in html_text or "Проверяем, что вы не робот" in html_text
+    return looks_like_bot_challenge(html_text)
 
 
 def _fetch_eis_session_via_playwright(target_url: str, timeout_ms: int = 45000) -> tuple[dict[str, str], str]:
     """Solve Anubis challenge in headless Chromium and return (cookies_dict, user_agent)."""
-    from playwright.sync_api import sync_playwright
-
-    ua = _DEFAULT_BROWSER_UA
-    cookies_dict: dict[str, str] = {}
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        try:
-            context = browser.new_context(user_agent=ua, ignore_https_errors=True)
-            page = context.new_page()
-            page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
-            try:
-                page.wait_for_function(
-                    """() => {
-                        const hasBlocks = document.querySelectorAll('.search-registry-entry-block').length > 0;
-                        const noAnubis = !document.getElementById('anubis_challenge');
-                        return hasBlocks || (noAnubis && document.readyState === 'complete');
-                    }""",
-                    timeout=30000,
-                )
-            except Exception:
-                pass
-            page.wait_for_timeout(1500)
-            for cookie in context.cookies():
-                name = cookie.get("name")
-                value = cookie.get("value")
-                if name and value is not None:
-                    cookies_dict[str(name)] = str(value)
-        finally:
-            browser.close()
-
-    return cookies_dict, ua
+    return fetch_session_via_playwright(
+        target_url,
+        timeout_ms=timeout_ms,
+        wait_for_expression=_EIS_READY_EXPRESSION,
+        user_agent=_DEFAULT_BROWSER_UA,
+    )
 
 
 class EIS44FZClient:
@@ -217,8 +200,9 @@ class EIS44FZClient:
         self.enable_browser_fallback = enable_browser_fallback
 
     def _request_html(self, params: dict[str, str]) -> str:
-        cookies = dict(_SESSION_CACHE.get("cookies") or {})
-        user_agent = str(_SESSION_CACHE.get("user_agent") or _DEFAULT_BROWSER_UA)
+        cached_cookies, cached_ua = get_cached_session("eis_44fz")
+        cookies = dict(_SESSION_CACHE.get("cookies") or {}) or cached_cookies
+        user_agent = str(_SESSION_CACHE.get("user_agent") or cached_ua or _DEFAULT_BROWSER_UA)
 
         with httpx.Client(
             verify=_create_eis_ssl_context(),
@@ -249,6 +233,7 @@ class EIS44FZClient:
             if fresh_cookies:
                 _SESSION_CACHE["cookies"] = fresh_cookies
                 _SESSION_CACHE["user_agent"] = fresh_ua
+                store_cached_session(fresh_cookies, fresh_ua, scope="eis_44fz")
                 with httpx.Client(
                     verify=_create_eis_ssl_context(),
                     timeout=self.timeout,

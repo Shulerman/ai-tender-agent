@@ -74,6 +74,7 @@ from app.commercial.service import (
     get_commercial_match_evidence_verifications,
     run_commercial_matcher,
     compare_supplier_offers,
+    auto_select_offers_for_analysis,
     create_commercial_proposal_version,
     create_supplier_offer,
 )
@@ -1772,7 +1773,7 @@ def discover_eis_tenders(
 
     try:
         items = EIS44FZClient().search(query=normalized_query, page=page)
-        saved = import_results(db, items)
+        saved = import_results(db, _berezka_items_to_import_payloads(items))
     except httpx.HTTPError as exc:
         raise HTTPException(
             status_code=502,
@@ -2954,6 +2955,48 @@ def _match_offers_comparison_payload(
     }
 
 
+@app.post("/commercial/analyses/{analysis_id}/matches/auto-select-offers")
+def auto_select_match_offers_endpoint(
+    analysis_id: int,
+    payload: dict = None,
+    db: Session = Depends(get_db),
+):
+    """Автоматически выбирает лучшие предложения среди всех поставщиков по позициям анализа."""
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="Тело запроса должно быть JSON-объектом")
+
+    allowed_fields = {"run_id", "require_verified", "overwrite_existing"}
+    if set(payload) - allowed_fields:
+        raise HTTPException(
+            status_code=422,
+            detail="Допускаются только поля run_id, require_verified, overwrite_existing",
+        )
+
+    run_id = payload.get("run_id")
+    if run_id is not None and (isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0):
+        raise HTTPException(status_code=422, detail="run_id должен быть положительным целым числом")
+
+    require_verified = payload.get("require_verified", False)
+    overwrite_existing = payload.get("overwrite_existing", True)
+    if not isinstance(require_verified, bool) or not isinstance(overwrite_existing, bool):
+        raise HTTPException(status_code=422, detail="require_verified и overwrite_existing должны быть bool")
+
+    try:
+        return auto_select_offers_for_analysis(
+            db=db,
+            analysis_id=analysis_id,
+            run_id=run_id,
+            require_verified=require_verified,
+            overwrite_existing=overwrite_existing,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        code = 404 if "не найден" in msg else 400
+        raise HTTPException(status_code=code, detail=msg)
+
+
 @app.get("/commercial/analyses/{analysis_id}/matches/{match_id}/offers/compare")
 def compare_match_supplier_offers(
     analysis_id: int,
@@ -3247,7 +3290,7 @@ def _resolve_tender_for_analysis(db, analysis):
 @app.get("/ui", response_class=HTMLResponse)
 def tender_workflow_ui():
     """Одностраничный интерфейс сквозного цикла закупки."""
-    return HTMLResponse(content='<!doctype html>\n<html lang="ru">\n<head>\n  <meta charset="utf-8" />\n  <meta name="viewport" content="width=device-width, initial-scale=1" />\n  <title>AI Tender Agent — Рабочий цикл</title>\n  <style>\n    body { font-family: system-ui, sans-serif; margin: 24px auto; max-width: 1120px; padding: 0 16px; color: #1b1f24; }\n    h1 { font-size: 20px; margin-bottom: 16px; }\n    section { border: 1px solid #d0d7de; border-radius: 8px; padding: 14px 16px; margin-bottom: 16px; }\n    h2 { font-size: 15px; margin: 0 0 10px; }\n    label { display: block; font-size: 13px; margin: 8px 0 4px; }\n    input, textarea, select { width: 100%; box-sizing: border-box; padding: 7px 9px; font-family: inherit; font-size: 13px; }\n    textarea { min-height: 70px; font-family: ui-monospace, Consolas, monospace; }\n    button { margin-top: 10px; margin-right: 8px; padding: 7px 14px; font-size: 13px; cursor: pointer; }\n    pre { background: #f6f8fa; padding: 10px; border-radius: 6px; overflow: auto; font-size: 12px; max-height: 240px; }\n    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 12px; }\n    th, td { border: 1px solid #d0d7de; padding: 6px 8px; text-align: left; vertical-align: top; }\n    th { background: #f6f8fa; }\n    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }\n    .links a { margin-right: 14px; font-size: 13px; }\n    .summary-bar { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 10px; padding: 8px 12px; background: #f6f8fa; border-radius: 6px; font-size: 12px; }\n    .status-note { font-size: 12px; color: #57606a; margin-left: 6px; }\n  </style>\n</head>\n<body>\n  <h1>AI Tender Agent — цикл от документа до КП</h1>\n\n  <section>\n    <h2>1. Загрузка документа и требования</h2>\n    <form id="docForm">\n      <div class="row">\n        <div>\n          <label>Файл документа</label>\n          <input type="file" name="file" required />\n        </div>\n        <div>\n          <label>ID тендера (необязательно)</label>\n          <input type="text" name="tender_id" placeholder="например, 214 или T-101" />\n        </div>\n      </div>\n      <button type="submit">Загрузить документ</button>\n      <span id="docStatus" class="status-note"></span>\n    </form>\n    <div class="row" style="margin-top:10px;">\n      <div>\n        <label>ID документа (document_id)</label>\n        <input type="number" id="reqDocId" placeholder="document_id" />\n      </div>\n      <div>\n        <label>ID анализа (analysis_id, необязательно)</label>\n        <input type="number" id="reqAnalysisId" placeholder="analysis_id" />\n      </div>\n    </div>\n    <button type="button" id="btnReq">Получить требования</button>\n    <div id="reqTableWrap"></div>\n    <pre id="outDoc">Ожидание действия...</pre>\n  </section>\n\n  <section>\n    <h2>2. Импорт прайса поставщика (Excel)</h2>\n    <form id="priceForm">\n      <div class="row">\n        <div>\n          <label>ID поставщика (supplier_id)</label>\n          <input type="number" name="supplier_id" required />\n        </div>\n        <div>\n          <label>Строка заголовка (header_row)</label>\n          <input type="number" name="header_row" value="1" />\n        </div>\n      </div>\n      <div class="row">\n        <div>\n          <label>Имя листа (sheet_name, необязательно)</label>\n          <input type="text" name="sheet_name" />\n        </div>\n        <div>\n          <label>Файл прайса (.xlsx)</label>\n          <input type="file" name="file" accept=".xlsx,.xls" required />\n        </div>\n      </div>\n      <label>Маппинг колонок (column_mapping JSON)</label>\n      <textarea name="column_mapping">{"name": "A", "price": "B"}</textarea>\n      <button type="submit">Импортировать прайс</button>\n      <span id="priceStatus" class="status-note"></span>\n    </form>\n    <pre id="outPrice">Ожидание действия...</pre>\n  </section>\n\n  <section>\n    <h2>3. Сопоставление позиций и выбор аналогов</h2>\n    <div class="row">\n      <div>\n        <label>ID анализа (analysis_id)</label>\n        <input type="number" id="matchAnalysisId" placeholder="например, 254" />\n      </div>\n      <div>\n        <label>Параметры сопоставления (JSON)</label>\n        <input type="text" id="matchPayload" value="{}" />\n      </div>\n    </div>\n    <button type="button" id="btnRunMatch">Запустить сопоставление</button>\n    <button type="button" id="btnApplySelections">Перенести выбор в запрос КП</button>\n    <span id="matchStatus" class="status-note"></span>\n    <div id="matchTableWrap"></div>\n    <pre id="outMatch">Ожидание действия...</pre>\n  </section>\n\n  <section>\n    <h2>4. Создание, просмотр и выгрузка КП</h2>\n    <label>ID анализа (analysis_id)</label>\n    <input type="number" id="propAnalysisId" placeholder="например, 254" />\n    <label>Тело запроса формирования КП (JSON)</label>\n    <textarea id="propPayload">{"match_selections": {}, "selection_mode": "auto"}</textarea>\n    <button type="button" id="btnCreateProp">Сформировать КП</button>\n    <span id="propStatus" class="status-note"></span>\n\n    <div class="row" style="margin-top:10px;">\n      <div>\n        <label>ID версии КП (proposal_id)</label>\n        <input type="number" id="exportPropId" placeholder="например, 60" />\n      </div>\n      <div class="links" style="align-self:end; padding-bottom:6px;">\n        <a id="linkDocx" href="#" target="_blank">Скачать DOCX</a>\n        <a id="linkXlsx" href="#" target="_blank">Скачать XLSX</a>\n      </div>\n    </div>\n    <button type="button" id="btnViewProp">Просмотреть результат КП</button>\n    <div id="propSummaryWrap"></div>\n    <pre id="outProp">Ожидание действия...</pre>\n  </section>\n\n  <script>\n    const show = (el, data) => {\n      el.textContent = typeof data === "string" ? data : JSON.stringify(data, null, 2);\n    };\n    const setStatus = (elId, msg) => {\n      const el = document.getElementById(elId);\n      if (el) el.textContent = msg || "";\n    };\n    const esc = (s) => String(s ?? "").replace(/[&<>"\']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",\'"\':"&quot;","\'":"&#39;"}[c]));\n    const updateExportLinks = (id) => {\n      const pid = id || document.getElementById("exportPropId").value;\n      document.getElementById("linkDocx").href = pid ? `/commercial/proposals/${pid}/document` : "#";\n      document.getElementById("linkXlsx").href = pid ? `/commercial/proposals/${pid}/spreadsheet` : "#";\n    };\n    document.getElementById("exportPropId").addEventListener("input", (e) => updateExportLinks(e.target.value));\n\n    const renderRequirements = (parsed) => {\n      const wrap = document.getElementById("reqTableWrap");\n      const items = Array.isArray(parsed) ? parsed : (parsed.items || parsed.requirements || []);\n      if (!items.length) { wrap.innerHTML = ""; return; }\n      const rows = items.map((it, idx) => {\n        const title = it.name || it.title || it.requirement_text || it.text || JSON.stringify(it);\n        const qty = it.quantity ?? it.qty ?? "";\n        const unit = it.unit ?? "";\n        return `<tr><td>${idx + 1}</td><td>${esc(title)}</td><td>${esc(qty)}</td><td>${esc(unit)}</td></tr>`;\n      }).join("");\n      wrap.innerHTML = `<table><thead><tr><th>#</th><th>Требование / позиция</th><th>Кол-во</th><th>Ед.</th></tr></thead><tbody>${rows}</tbody></table>`;\n    };\n\n    const renderMatches = (parsed) => {\n      const wrap = document.getElementById("matchTableWrap");\n      const items = Array.isArray(parsed) ? parsed : (parsed.matches || parsed.items || parsed.results || []);\n      if (!items.length) { wrap.innerHTML = ""; return; }\n      const rows = items.map((m, idx) => {\n        const reqKey = m.requirement_id ?? m.id ?? idx;\n        const reqName = m.requirement_name || m.requirement_title || m.requirement || `#${reqKey}`;\n        const status = m.match_status || m.status || "";\n        const cands = Array.isArray(m.candidates) ? m.candidates : (Array.isArray(m.matches) ? m.matches : []);\n        const bestId = m.selected_price_item_id ?? m.price_item_id ?? m.best_match_id ?? (cands[0] ? (cands[0].price_item_id ?? cands[0].id) : "");\n        const opts = cands.length\n          ? cands.map(c => {\n              const cid = c.price_item_id ?? c.id ?? "";\n              const cname = c.name || c.title || `Item #${cid}`;\n              const cprice = c.price != null ? ` (${c.price})` : "";\n              const sel = String(cid) === String(bestId) ? " selected" : "";\n              return `<option value="${esc(cid)}"${sel}>${esc(cname + cprice)}</option>`;\n            }).join("")\n          : `<option value="${esc(bestId)}">${esc(m.matched_name || m.price_item_name || (bestId ? "Item #" + bestId : "Нет варианта"))}</option>`;\n        const price = m.price ?? m.unit_price ?? (cands[0] ? cands[0].price : "");\n        return `<tr><td>${idx + 1}</td><td>${esc(reqName)}</td><td>${esc(status)}</td><td><select class="match-sel" data-req-id="${esc(reqKey)}">${opts}</select></td><td>${esc(price)}</td></tr>`;\n      }).join("");\n      wrap.innerHTML = `<table><thead><tr><th>#</th><th>Позиция</th><th>Статус</th><th>Выбор позиции / аналога</th><th>Цена</th></tr></thead><tbody>${rows}</tbody></table>`;\n    };\n\n    const renderProposalSummary = (parsed) => {\n      const wrap = document.getElementById("propSummaryWrap");\n      if (!parsed || typeof parsed !== "object") { wrap.innerHTML = ""; return; }\n      const lines = Array.isArray(parsed.items) ? parsed.items : (Array.isArray(parsed.lines) ? parsed.lines : []);\n      const missingCount = parsed.incomplete_count ?? parsed.unmatched_count ?? parsed.missing_items_count\n        ?? lines.filter(x => !(x.price_item_id || x.matched_price_item_id || x.unit_price != null || x.price != null)).length;\n      const totalAmt = parsed.total_amount ?? parsed.grand_total ?? parsed.amount ?? "";\n      const isIncomplete = Boolean(parsed.is_incomplete ?? (missingCount > 0));\n      wrap.innerHTML = `<div class="summary-bar">`\n        + `<span><strong>Позиций в КП:</strong> ${lines.length}</span>`\n        + `<span><strong>Неполных / без цены:</strong> ${esc(missingCount)}</span>`\n        + `<span><strong>Статус:</strong> ${isIncomplete ? "Неполное КП" : "Готово"}</span>`\n        + (totalAmt !== "" ? `<span><strong>Итого:</strong> ${esc(totalAmt)}</span>` : "")\n        + `</div>`;\n    };\n\n    document.getElementById("docForm").addEventListener("submit", async (e) => {\n      e.preventDefault();\n      setStatus("docStatus", "Загрузка...");\n      const fd = new FormData(e.target);\n      if (!fd.get("tender_id")) fd.delete("tender_id");\n      const res = await fetch("/documents/upload", { method: "POST", body: fd });\n      const text = await res.text();\n      setStatus("docStatus", `HTTP ${res.status}`);\n      show(document.getElementById("outDoc"), `${res.status}: ${text}`);\n      try {\n        const parsed = JSON.parse(text);\n        if (parsed.id || parsed.document_id) {\n          document.getElementById("reqDocId").value = parsed.id || parsed.document_id;\n        }\n        const aid = parsed.analysis_id || parsed.commercial_analysis_id;\n        if (aid) {\n          document.getElementById("reqAnalysisId").value = aid;\n          document.getElementById("matchAnalysisId").value = aid;\n          document.getElementById("propAnalysisId").value = aid;\n        }\n      } catch (_) {}\n    });\n\n    document.getElementById("btnReq").addEventListener("click", async () => {\n      const docId = document.getElementById("reqDocId").value;\n      if (!docId) return show(document.getElementById("outDoc"), "Укажите document_id");\n      setStatus("docStatus", "Запрос требований...");\n      const aid = document.getElementById("reqAnalysisId").value;\n      if (aid) {\n        document.getElementById("matchAnalysisId").value = aid;\n        document.getElementById("propAnalysisId").value = aid;\n      }\n      const q = aid ? `?analysis_id=${encodeURIComponent(aid)}` : "";\n      const res = await fetch(`/documents/${encodeURIComponent(docId)}/requirements${q}`);\n      const text = await res.text();\n      setStatus("docStatus", `HTTP ${res.status}`);\n      show(document.getElementById("outDoc"), `${res.status}: ${text}`);\n      try { renderRequirements(JSON.parse(text)); } catch (_) {}\n    });\n\n    document.getElementById("priceForm").addEventListener("submit", async (e) => {\n      e.preventDefault();\n      setStatus("priceStatus", "Импорт...");\n      const fd = new FormData(e.target);\n      if (!fd.get("sheet_name")) fd.delete("sheet_name");\n      const res = await fetch("/commercial/imports/excel", { method: "POST", body: fd });\n      const text = await res.text();\n      setStatus("priceStatus", `HTTP ${res.status}`);\n      show(document.getElementById("outPrice"), `${res.status}: ${text}`);\n    });\n\n    document.getElementById("btnRunMatch").addEventListener("click", async () => {\n      const aid = document.getElementById("matchAnalysisId").value || document.getElementById("propAnalysisId").value;\n      if (!aid) return show(document.getElementById("outMatch"), "Укажите analysis_id");\n      setStatus("matchStatus", "Сопоставление...");\n      document.getElementById("propAnalysisId").value = aid;\n      let bodyObj = {};\n      const rawBody = (document.getElementById("matchPayload").value || "").trim();\n      if (rawBody) {\n        try {\n          bodyObj = JSON.parse(rawBody);\n        } catch (err) {\n          setStatus("matchStatus", "");\n          return show(document.getElementById("outMatch"), "Некорректный JSON: " + err.message);\n        }\n      }\n      const res = await fetch(`/commercial/analyses/${encodeURIComponent(aid)}/match`, {\n        method: "POST",\n        headers: { "Content-Type": "application/json" },\n        body: JSON.stringify(bodyObj),\n      });\n      const text = await res.text();\n      setStatus("matchStatus", `HTTP ${res.status}`);\n      show(document.getElementById("outMatch"), `${res.status}: ${text}`);\n      try { renderMatches(JSON.parse(text)); } catch (_) {}\n    });\n\n    document.getElementById("btnApplySelections").addEventListener("click", () => {\n      const selections = {};\n      document.querySelectorAll("select.match-sel").forEach(sel => {\n        if (sel.value) selections[String(sel.dataset.reqId)] = Number.isNaN(Number(sel.value)) ? sel.value : Number(sel.value);\n      });\n      let cur = {};\n      try { cur = JSON.parse(document.getElementById("propPayload").value || "{}"); } catch (_) {}\n      cur.match_selections = selections;\n      document.getElementById("propPayload").value = JSON.stringify(cur, null, 2);\n      setStatus("matchStatus", `Перенесено позиций: ${Object.keys(selections).length}`);\n      show(document.getElementById("outMatch"), "Выбор позиций перенесён в match_selections");\n    });\n\n    document.getElementById("btnCreateProp").addEventListener("click", async () => {\n      const aid = document.getElementById("propAnalysisId").value;\n      if (!aid) return show(document.getElementById("outProp"), "Укажите analysis_id");\n      setStatus("propStatus", "Формирование КП...");\n      let bodyObj;\n      try {\n        bodyObj = JSON.parse(document.getElementById("propPayload").value);\n      } catch (err) {\n        setStatus("propStatus", "");\n        return show(document.getElementById("outProp"), "Некорректный JSON: " + err.message);\n      }\n      const res = await fetch(`/commercial/analyses/${encodeURIComponent(aid)}/proposals`, {\n        method: "POST",\n        headers: { "Content-Type": "application/json" },\n        body: JSON.stringify(bodyObj),\n      });\n      const text = await res.text();\n      setStatus("propStatus", `HTTP ${res.status}`);\n      show(document.getElementById("outProp"), `${res.status}: ${text}`);\n      try {\n        const parsed = JSON.parse(text);\n        renderProposalSummary(parsed);\n        const pid = parsed.id || parsed.proposal_id;\n        if (pid) {\n          document.getElementById("exportPropId").value = pid;\n          updateExportLinks(pid);\n        }\n      } catch (_) {}\n    });\n\n    document.getElementById("btnViewProp").addEventListener("click", async () => {\n      const pid = document.getElementById("exportPropId").value;\n      if (!pid) return show(document.getElementById("outProp"), "Укажите proposal_id");\n      setStatus("propStatus", "Загрузка КП...");\n      updateExportLinks(pid);\n      const res = await fetch(`/commercial/proposals/${encodeURIComponent(pid)}`);\n      const text = await res.text();\n      setStatus("propStatus", `HTTP ${res.status}`);\n      show(document.getElementById("outProp"), `${res.status}: ${text}`);\n      try { renderProposalSummary(JSON.parse(text)); } catch (_) {}\n    });\n  </script>\n</body>\n</html>')
+    return HTMLResponse(content='<!doctype html>\n<html lang="ru">\n<head>\n  <meta charset="utf-8" />\n  <meta name="viewport" content="width=device-width, initial-scale=1" />\n  <title>AI Tender Agent — Рабочий цикл</title>\n  <style>\n    body { font-family: system-ui, sans-serif; margin: 24px auto; max-width: 1120px; padding: 0 16px; color: #1b1f24; }\n    h1 { font-size: 20px; margin-bottom: 16px; }\n    section { border: 1px solid #d0d7de; border-radius: 8px; padding: 14px 16px; margin-bottom: 16px; }\n    h2 { font-size: 15px; margin: 0 0 10px; }\n    label { display: block; font-size: 13px; margin: 8px 0 4px; }\n    input, textarea, select { width: 100%; box-sizing: border-box; padding: 7px 9px; font-family: inherit; font-size: 13px; }\n    textarea { min-height: 70px; font-family: ui-monospace, Consolas, monospace; }\n    button { margin-top: 10px; margin-right: 8px; padding: 7px 14px; font-size: 13px; cursor: pointer; }\n    pre { background: #f6f8fa; padding: 10px; border-radius: 6px; overflow: auto; font-size: 12px; max-height: 240px; }\n    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 12px; }\n    th, td { border: 1px solid #d0d7de; padding: 6px 8px; text-align: left; vertical-align: top; }\n    th { background: #f6f8fa; }\n    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }\n    .links a { margin-right: 14px; font-size: 13px; }\n    .summary-bar { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 10px; padding: 8px 12px; background: #f6f8fa; border-radius: 6px; font-size: 12px; }\n    .status-note { font-size: 12px; color: #57606a; margin-left: 6px; }\n  </style>\n</head>\n<body>\n  <h1>AI Tender Agent — цикл от документа до КП</h1>\n\n  <section>\n    <h2>1. Загрузка документа и требования</h2>\n    <form id="docForm">\n      <div class="row">\n        <div>\n          <label>Файл документа</label>\n          <input type="file" name="file" required />\n        </div>\n        <div>\n          <label>ID тендера (необязательно)</label>\n          <input type="text" name="tender_id" placeholder="например, 214 или T-101" />\n        </div>\n      </div>\n      <button type="submit">Загрузить документ</button>\n      <span id="docStatus" class="status-note"></span>\n    </form>\n    <div class="row" style="margin-top:10px;">\n      <div>\n        <label>ID документа (document_id)</label>\n        <input type="number" id="reqDocId" placeholder="document_id" />\n      </div>\n      <div>\n        <label>ID анализа (analysis_id, необязательно)</label>\n        <input type="number" id="reqAnalysisId" placeholder="analysis_id" />\n      </div>\n    </div>\n    <button type="button" id="btnReq">Получить требования</button>\n    <div id="reqTableWrap"></div>\n    <pre id="outDoc">Ожидание действия...</pre>\n  </section>\n\n  <section>\n    <h2>2. Импорт прайса поставщика (Excel)</h2>\n    <form id="priceForm">\n      <div class="row">\n        <div>\n          <label>ID поставщика (supplier_id)</label>\n          <input type="number" name="supplier_id" required />\n        </div>\n        <div>\n          <label>Строка заголовка (header_row)</label>\n          <input type="number" name="header_row" value="1" />\n        </div>\n      </div>\n      <div class="row">\n        <div>\n          <label>Имя листа (sheet_name, необязательно)</label>\n          <input type="text" name="sheet_name" />\n        </div>\n        <div>\n          <label>Файл прайса (.xlsx)</label>\n          <input type="file" name="file" accept=".xlsx,.xls" required />\n        </div>\n      </div>\n      <label>Маппинг колонок (column_mapping JSON)</label>\n      <textarea name="column_mapping">{"name": "A", "price": "B"}</textarea>\n      <button type="submit">Импортировать прайс</button>\n      <span id="priceStatus" class="status-note"></span>\n    </form>\n    <pre id="outPrice">Ожидание действия...</pre>\n  </section>\n\n  <section>\n    <h2>3. Сопоставление позиций и выбор аналогов</h2>\n    <div class="row">\n      <div>\n        <label>ID анализа (analysis_id)</label>\n        <input type="number" id="matchAnalysisId" placeholder="например, 254" />\n      </div>\n      <div>\n        <label>Параметры сопоставления (JSON)</label>\n        <input type="text" id="matchPayload" value="{}" />\n      </div>\n    </div>\n    <button type="button" id="btnRunMatch">Запустить сопоставление</button>\n    <button type="button" id="btnApplySelections">Перенести выбор в запрос КП</button><button type="button" id="btnAutoBestPrice">Автоподбор лучших цен</button>\n    <span id="matchStatus" class="status-note"></span>\n    <div id="matchTableWrap"></div>\n    <pre id="outMatch">Ожидание действия...</pre>\n  </section>\n\n  <section>\n    <h2>4. Создание, просмотр и выгрузка КП</h2>\n    <label>ID анализа (analysis_id)</label>\n    <input type="number" id="propAnalysisId" placeholder="например, 254" />\n    <label>Тело запроса формирования КП (JSON)</label>\n    <textarea id="propPayload">{"match_selections": {}, "selection_mode": "auto"}</textarea>\n    <button type="button" id="btnCreateProp">Сформировать КП</button>\n    <span id="propStatus" class="status-note"></span>\n\n    <div class="row" style="margin-top:10px;">\n      <div>\n        <label>ID версии КП (proposal_id)</label>\n        <input type="number" id="exportPropId" placeholder="например, 60" />\n      </div>\n      <div class="links" style="align-self:end; padding-bottom:6px;">\n        <a id="linkDocx" href="#" target="_blank">Скачать DOCX</a>\n        <a id="linkXlsx" href="#" target="_blank">Скачать XLSX</a>\n      </div>\n    </div>\n    <button type="button" id="btnViewProp">Просмотреть результат КП</button>\n    <div id="propSummaryWrap"></div>\n    <pre id="outProp">Ожидание действия...</pre>\n  </section>\n\n  <script>\n    const show = (el, data) => {\n      el.textContent = typeof data === "string" ? data : JSON.stringify(data, null, 2);\n    };\n    const setStatus = (elId, msg) => {\n      const el = document.getElementById(elId);\n      if (el) el.textContent = msg || "";\n    };\n    const esc = (s) => String(s ?? "").replace(/[&<>"\']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",\'"\':"&quot;","\'":"&#39;"}[c]));\n    const updateExportLinks = (id) => {\n      const pid = id || document.getElementById("exportPropId").value;\n      document.getElementById("linkDocx").href = pid ? `/commercial/proposals/${pid}/document` : "#";\n      document.getElementById("linkXlsx").href = pid ? `/commercial/proposals/${pid}/spreadsheet` : "#";\n    };\n    document.getElementById("exportPropId").addEventListener("input", (e) => updateExportLinks(e.target.value));\n\n    const renderRequirements = (parsed) => {\n      const wrap = document.getElementById("reqTableWrap");\n      const items = Array.isArray(parsed) ? parsed : (parsed.items || parsed.requirements || []);\n      if (!items.length) { wrap.innerHTML = ""; return; }\n      const rows = items.map((it, idx) => {\n        const title = it.name || it.title || it.requirement_text || it.text || JSON.stringify(it);\n        const qty = it.quantity ?? it.qty ?? "";\n        const unit = it.unit ?? "";\n        return `<tr><td>${idx + 1}</td><td>${esc(title)}</td><td>${esc(qty)}</td><td>${esc(unit)}</td></tr>`;\n      }).join("");\n      wrap.innerHTML = `<table><thead><tr><th>#</th><th>Требование / позиция</th><th>Кол-во</th><th>Ед.</th></tr></thead><tbody>${rows}</tbody></table>`;\n    };\n\n    let lastMatchItems = [];\n\n    const formatSupplierOffer = (cand, fallbackName, fallbackPrice) => {\n      if (!cand && !fallbackName) return "Не выбран";\n      const supName = (cand && (cand.supplier_name || cand.supplier)) || fallbackName || "Поставщик не указан";\n      const itemTitle = (cand && (cand.name || cand.title || cand.product_name)) || "";\n      const pVal = cand && cand.price != null ? cand.price : fallbackPrice;\n      const pricePart = pVal != null && pVal !== "" ? ` — ${pVal}` : "";\n      const titlePart = itemTitle ? ` (${itemTitle})` : "";\n      return `${supName}${titlePart}${pricePart}`;\n    };\n\n    const renderMatches = (parsed) => {\n      const wrap = document.getElementById("matchTableWrap");\n      const items = Array.isArray(parsed) ? parsed : (parsed.matches || parsed.items || parsed.results || []);\n      lastMatchItems = items;\n      if (!items.length) { wrap.innerHTML = ""; return; }\n      const rows = items.map((m, idx) => {\n        const reqKey = m.requirement_id ?? m.id ?? idx;\n        const reqName = m.requirement_name || m.requirement_title || m.requirement || `#${reqKey}`;\n        const status = m.match_status || m.status || "";\n        const cands = Array.isArray(m.candidates) ? m.candidates : (Array.isArray(m.matches) ? m.matches : []);\n        const reserves = Array.isArray(m.backup_offers) ? m.backup_offers : (Array.isArray(m.backups) ? m.backups : []);\n        const bestId = m.selected_price_item_id ?? m.price_item_id ?? m.best_match_id ?? (cands[0] ? (cands[0].price_item_id ?? cands[0].id) : "");\n        const opts = cands.length\n          ? cands.map(c => {\n              const cid = c.price_item_id ?? c.id ?? "";\n              const sup = c.supplier_name || c.supplier || "";\n              const cname = c.name || c.title || `Item #${cid}`;\n              const cprice = c.price != null ? ` (${c.price})` : "";\n              const supTag = sup ? `[${sup}] ` : "";\n              const sel = String(cid) === String(bestId) ? " selected" : "";\n              return `<option value="${esc(cid)}"${sel}>${esc(supTag + cname + cprice)}</option>`;\n            }).join("")\n          : `<option value="${esc(bestId)}">${esc(m.matched_name || m.price_item_name || (bestId ? "Item #" + bestId : "Нет варианта"))}</option>`;\n        const selectedCand = cands.find(c => String(c.price_item_id ?? c.id ?? "") === String(bestId)) || cands[0] || null;\n        const selectedSupplierLabel = m.selected_supplier_name || m.supplier_name || (selectedCand && (selectedCand.supplier_name || selectedCand.supplier)) || "—";\n        const backupList = reserves.length\n          ? reserves.map(r => formatSupplierOffer(r, r.supplier_name || r.name, r.price)).join("; ")\n          : (cands.length > 1\n              ? cands.slice(1).map(r => formatSupplierOffer(r, r.supplier_name || r.name, r.price)).join("; ")\n              : "—");\n        const price = m.price ?? m.unit_price ?? (selectedCand ? selectedCand.price : "");\n        return `<tr><td>${idx + 1}</td><td>${esc(reqName)}</td><td>${esc(status)}</td><td><div><strong>${esc(selectedSupplierLabel)}</strong></div><select class="match-sel" data-req-id="${esc(reqKey)}">${opts}</select></td><td>${esc(backupList)}</td><td>${esc(price)}</td></tr>`;\n      }).join("");\n      wrap.innerHTML = `<table><thead><tr><th>#</th><th>Позиция</th><th>Статус</th><th>Выбранный поставщик / аналог</th><th>Резервные предложения</th><th>Цена</th></tr></thead><tbody>${rows}</tbody></table>`;\n    };\n\n    document.getElementById("btnAutoBestPrice").addEventListener("click", () => {\n      let changed = 0;\n      document.querySelectorAll("select.match-sel").forEach((sel, rowIdx) => {\n        const item = lastMatchItems[rowIdx] || {};\n        const cands = Array.isArray(item.candidates) ? item.candidates : (Array.isArray(item.matches) ? item.matches : []);\n        let bestOptVal = "";\n        let bestPrice = Infinity;\n        if (cands.length) {\n          cands.forEach(c => {\n            const cid = String(c.price_item_id ?? c.id ?? "");\n            const p = Number(c.price);\n            if (cid && !Number.isNaN(p) && p >= 0 && p < bestPrice) {\n              bestPrice = p;\n              bestOptVal = cid;\n            }\n          });\n        }\n        if (!bestOptVal && sel.options.length) {\n          for (const opt of sel.options) {\n            const matchPrice = opt.textContent.match(/\\(([0-9]+(?:\\.[0-9]+)?)\\)/);\n            const p = matchPrice ? Number(matchPrice[1]) : NaN;\n            if (!Number.isNaN(p) && p >= 0 && p < bestPrice) {\n              bestPrice = p;\n              bestOptVal = opt.value;\n            }\n          }\n        }\n        if (bestOptVal && sel.value !== bestOptVal) {\n          sel.value = bestOptVal;\n          changed += 1;\n        }\n      });\n      setStatus("matchStatus", `Автоподбор завершён (обновлено позиций: ${changed})`);\n    });\n\n    const renderProposalSummary = (parsed) => {\n      const wrap = document.getElementById("propSummaryWrap");\n      if (!parsed || typeof parsed !== "object") { wrap.innerHTML = ""; return; }\n      const lines = Array.isArray(parsed.items) ? parsed.items : (Array.isArray(parsed.lines) ? parsed.lines : []);\n      const missingCount = parsed.incomplete_count ?? parsed.unmatched_count ?? parsed.missing_items_count\n        ?? lines.filter(x => !(x.price_item_id || x.matched_price_item_id || x.unit_price != null || x.price != null)).length;\n      const totalAmt = parsed.total_amount ?? parsed.grand_total ?? parsed.amount ?? "";\n      const isIncomplete = Boolean(parsed.is_incomplete ?? (missingCount > 0));\n      wrap.innerHTML = `<div class="summary-bar">`\n        + `<span><strong>Позиций в КП:</strong> ${lines.length}</span>`\n        + `<span><strong>Неполных / без цены:</strong> ${esc(missingCount)}</span>`\n        + `<span><strong>Статус:</strong> ${isIncomplete ? "Неполное КП" : "Готово"}</span>`\n        + (totalAmt !== "" ? `<span><strong>Итого:</strong> ${esc(totalAmt)}</span>` : "")\n        + `</div>`;\n    };\n\n    document.getElementById("docForm").addEventListener("submit", async (e) => {\n      e.preventDefault();\n      setStatus("docStatus", "Загрузка...");\n      const fd = new FormData(e.target);\n      if (!fd.get("tender_id")) fd.delete("tender_id");\n      const res = await fetch("/documents/upload", { method: "POST", body: fd });\n      const text = await res.text();\n      setStatus("docStatus", `HTTP ${res.status}`);\n      show(document.getElementById("outDoc"), `${res.status}: ${text}`);\n      try {\n        const parsed = JSON.parse(text);\n        if (parsed.id || parsed.document_id) {\n          document.getElementById("reqDocId").value = parsed.id || parsed.document_id;\n        }\n        const aid = parsed.analysis_id || parsed.commercial_analysis_id;\n        if (aid) {\n          document.getElementById("reqAnalysisId").value = aid;\n          document.getElementById("matchAnalysisId").value = aid;\n          document.getElementById("propAnalysisId").value = aid;\n        }\n      } catch (_) {}\n    });\n\n    document.getElementById("btnReq").addEventListener("click", async () => {\n      const docId = document.getElementById("reqDocId").value;\n      if (!docId) return show(document.getElementById("outDoc"), "Укажите document_id");\n      setStatus("docStatus", "Запрос требований...");\n      const aid = document.getElementById("reqAnalysisId").value;\n      if (aid) {\n        document.getElementById("matchAnalysisId").value = aid;\n        document.getElementById("propAnalysisId").value = aid;\n      }\n      const q = aid ? `?analysis_id=${encodeURIComponent(aid)}` : "";\n      const res = await fetch(`/documents/${encodeURIComponent(docId)}/requirements${q}`);\n      const text = await res.text();\n      setStatus("docStatus", `HTTP ${res.status}`);\n      show(document.getElementById("outDoc"), `${res.status}: ${text}`);\n      try { renderRequirements(JSON.parse(text)); } catch (_) {}\n    });\n\n    document.getElementById("priceForm").addEventListener("submit", async (e) => {\n      e.preventDefault();\n      setStatus("priceStatus", "Импорт...");\n      const fd = new FormData(e.target);\n      if (!fd.get("sheet_name")) fd.delete("sheet_name");\n      const res = await fetch("/commercial/imports/excel", { method: "POST", body: fd });\n      const text = await res.text();\n      setStatus("priceStatus", `HTTP ${res.status}`);\n      show(document.getElementById("outPrice"), `${res.status}: ${text}`);\n    });\n\n    document.getElementById("btnRunMatch").addEventListener("click", async () => {\n      const aid = document.getElementById("matchAnalysisId").value || document.getElementById("propAnalysisId").value;\n      if (!aid) return show(document.getElementById("outMatch"), "Укажите analysis_id");\n      setStatus("matchStatus", "Сопоставление...");\n      document.getElementById("propAnalysisId").value = aid;\n      let bodyObj = {};\n      const rawBody = (document.getElementById("matchPayload").value || "").trim();\n      if (rawBody) {\n        try {\n          bodyObj = JSON.parse(rawBody);\n        } catch (err) {\n          setStatus("matchStatus", "");\n          return show(document.getElementById("outMatch"), "Некорректный JSON: " + err.message);\n        }\n      }\n      const res = await fetch(`/commercial/analyses/${encodeURIComponent(aid)}/match`, {\n        method: "POST",\n        headers: { "Content-Type": "application/json" },\n        body: JSON.stringify(bodyObj),\n      });\n      const text = await res.text();\n      setStatus("matchStatus", `HTTP ${res.status}`);\n      show(document.getElementById("outMatch"), `${res.status}: ${text}`);\n      try { renderMatches(JSON.parse(text)); } catch (_) {}\n    });\n\n    document.getElementById("btnApplySelections").addEventListener("click", () => {\n      const selections = {};\n      document.querySelectorAll("select.match-sel").forEach(sel => {\n        if (sel.value) selections[String(sel.dataset.reqId)] = Number.isNaN(Number(sel.value)) ? sel.value : Number(sel.value);\n      });\n      let cur = {};\n      try { cur = JSON.parse(document.getElementById("propPayload").value || "{}"); } catch (_) {}\n      cur.match_selections = selections;\n      document.getElementById("propPayload").value = JSON.stringify(cur, null, 2);\n      setStatus("matchStatus", `Перенесено позиций: ${Object.keys(selections).length}`);\n      show(document.getElementById("outMatch"), "Выбор позиций перенесён в match_selections");\n    });\n\n    document.getElementById("btnCreateProp").addEventListener("click", async () => {\n      const aid = document.getElementById("propAnalysisId").value;\n      if (!aid) return show(document.getElementById("outProp"), "Укажите analysis_id");\n      setStatus("propStatus", "Формирование КП...");\n      let bodyObj;\n      try {\n        bodyObj = JSON.parse(document.getElementById("propPayload").value);\n      } catch (err) {\n        setStatus("propStatus", "");\n        return show(document.getElementById("outProp"), "Некорректный JSON: " + err.message);\n      }\n      const res = await fetch(`/commercial/analyses/${encodeURIComponent(aid)}/proposals`, {\n        method: "POST",\n        headers: { "Content-Type": "application/json" },\n        body: JSON.stringify(bodyObj),\n      });\n      const text = await res.text();\n      setStatus("propStatus", `HTTP ${res.status}`);\n      show(document.getElementById("outProp"), `${res.status}: ${text}`);\n      try {\n        const parsed = JSON.parse(text);\n        renderProposalSummary(parsed);\n        const pid = parsed.id || parsed.proposal_id;\n        if (pid) {\n          document.getElementById("exportPropId").value = pid;\n          updateExportLinks(pid);\n        }\n      } catch (_) {}\n    });\n\n    document.getElementById("btnViewProp").addEventListener("click", async () => {\n      const pid = document.getElementById("exportPropId").value;\n      if (!pid) return show(document.getElementById("outProp"), "Укажите proposal_id");\n      setStatus("propStatus", "Загрузка КП...");\n      updateExportLinks(pid);\n      const res = await fetch(`/commercial/proposals/${encodeURIComponent(pid)}`);\n      const text = await res.text();\n      setStatus("propStatus", `HTTP ${res.status}`);\n      show(document.getElementById("outProp"), `${res.status}: ${text}`);\n      try { renderProposalSummary(JSON.parse(text)); } catch (_) {}\n    });\n  </script>\n</body>\n</html>')
 
 
 @app.get("/commercial/proposals/{proposal_id}/document")
@@ -3976,6 +4019,63 @@ def delete_eis_search_query(query_id: int, db: Session = Depends(get_db)):
     return {"deleted": True, "id": query_id}
 
 
+def _berezka_items_to_import_payloads(items: list[dict]) -> list[dict]:
+    allowed_keys = {"tender_id", "title", "price", "region", "published_at"}
+    payloads: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        row = {k: v for k, v in item.items() if k in allowed_keys and v is not None}
+        if row.get("tender_id") and row.get("title"):
+            payloads.append(row)
+    return payloads
+
+
+@app.post("/tenders/discovery/berezka")
+def discover_berezka_tenders(
+    query: str | None = None,
+    region: str | None = None,
+    page: int = 1,
+    db: Session = Depends(get_db),
+):
+    from fastapi import HTTPException
+    import httpx
+
+    from app.tenders.berezka import BerezkaClient
+    from app.tenders.eis_44fz import import_results
+
+    if page < 1:
+        raise HTTPException(status_code=422, detail="page must be greater than or equal to 1")
+
+    normalized_query = query.strip() if isinstance(query, str) and query.strip() else None
+    normalized_region = region.strip() if isinstance(region, str) and region.strip() else None
+
+    try:
+        items = BerezkaClient().search(
+            query=normalized_query,
+            region=normalized_region,
+            page=page,
+        )
+        saved = import_results(db, _berezka_items_to_import_payloads(items))
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Берёзка недоступна или вернула ошибку HTTP: {type(exc).__name__}",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422 if "page" in str(exc) else 502, detail=str(exc)) from exc
+
+    created = sum(1 for _, status in saved if status == "created")
+    updated = sum(1 for _, status in saved if status == "updated")
+
+    return {
+        "source": "Берёзка",
+        "found": len(items),
+        "created": created,
+        "updated": updated,
+        "tender_ids": [tender.tender_id for tender, _ in saved],
+    }
+
 @app.post("/tenders/discovery/eis-44fz/active")
 def discover_eis_tenders_by_active_queries(
     db: Session = Depends(get_db),
@@ -4043,7 +4143,7 @@ def discover_eis_tenders_by_active_queries(
         try:
             query_region = getattr(saved_query, "region", None)
             items = EIS44FZClient().search(query=query_text, page=1, region=query_region)
-            saved = import_results(db, items)
+            saved = import_results(db, _berezka_items_to_import_payloads(items))
             document_metrics = collect_documents_for_discovered_tenders(db, items, saved)
 
             created_count = sum(
@@ -4123,6 +4223,144 @@ def discover_eis_tenders_by_active_queries(
         "results": results,
     }
 
+
+
+@app.post("/tenders/discovery/berezka/active")
+def discover_berezka_tenders_by_active_queries(
+    db: Session = Depends(get_db),
+    triggered_by: str = "manual",
+):
+    from fastapi import HTTPException
+    import httpx
+
+    from app.database import TenderSearchRunDB, TenderSearchRunQueryDB
+    from app.tenders.berezka import BerezkaClient
+    from app.tenders.eis_44fz import import_results
+
+    if triggered_by not in {"manual", "scheduled"}:
+        raise HTTPException(
+            status_code=422,
+            detail="triggered_by must be manual or scheduled",
+        )
+
+    latest_query = (
+        db.query(SearchQueryDB)
+        .filter(SearchQueryDB.enabled.is_(True))
+        .order_by(SearchQueryDB.id.desc())
+        .first()
+    )
+    queries = [latest_query] if latest_query is not None else []
+
+    run = TenderSearchRunDB(
+        status="running",
+        triggered_by=triggered_by,
+        queries_total=len(queries),
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    run_id = run.id
+
+    results = []
+    totals = {
+        "found": 0,
+        "created": 0,
+        "updated": 0,
+    }
+    succeeded = 0
+    failed = 0
+
+    for saved_query in queries:
+        query_id = saved_query.id
+        query_text = saved_query.query
+        query_region = getattr(saved_query, "region", None)
+
+        query_run = TenderSearchRunQueryDB(
+            run_id=run_id,
+            search_query_id=query_id,
+            query_text=query_text,
+            status="running",
+        )
+        db.add(query_run)
+        db.commit()
+        db.refresh(query_run)
+        query_run_id = query_run.id
+
+        try:
+            items = BerezkaClient().search(
+                query=query_text,
+                region=query_region,
+                page=1,
+            )
+            saved = import_results(db, _berezka_items_to_import_payloads(items))
+
+            created_count = sum(1 for _, status in saved if status == "created")
+            updated_count = sum(1 for _, status in saved if status == "updated")
+
+            query_run = db.get(TenderSearchRunQueryDB, query_run_id)
+            query_run.status = "completed"
+            query_run.finished_at = utcnow_naive()
+            query_run.found = len(items)
+            query_run.created = created_count
+            query_run.updated = updated_count
+            db.commit()
+
+            totals["found"] += len(items)
+            totals["created"] += created_count
+            totals["updated"] += updated_count
+            succeeded += 1
+            results.append(
+                {
+                    "query_id": query_id,
+                    "query": query_text,
+                    "region": query_region,
+                    "status": "completed",
+                    "found": len(items),
+                    "created": created_count,
+                    "updated": updated_count,
+                    "tender_ids": [tender.tender_id for tender, _ in saved],
+                }
+            )
+        except Exception as exc:
+            failed += 1
+            db.rollback()
+            query_run = db.get(TenderSearchRunQueryDB, query_run_id)
+            if query_run is not None:
+                query_run.status = "failed"
+                query_run.finished_at = utcnow_naive()
+                query_run.error_message = str(exc)[:500]
+                db.commit()
+            results.append(
+                {
+                    "query_id": query_id,
+                    "query": query_text,
+                    "region": query_region,
+                    "status": "failed",
+                    "error": str(exc),
+                }
+            )
+
+    run = db.get(TenderSearchRunDB, run_id)
+    run.finished_at = utcnow_naive()
+    run.queries_succeeded = succeeded
+    run.queries_failed = failed
+    run.found_total = totals["found"]
+    run.created_total = totals["created"]
+    run.updated_total = totals["updated"]
+    run.status = "completed" if failed == 0 else ("partial" if succeeded > 0 else "failed")
+    db.commit()
+    db.refresh(run)
+
+    return {
+        "run_id": run.id,
+        "status": run.status,
+        "triggered_by": run.triggered_by,
+        "queries_total": len(queries),
+        "queries_succeeded": succeeded,
+        "queries_failed": failed,
+        **totals,
+        "results": results,
+    }
 
 @app.get("/tenders/discovery/runs")
 def list_tender_search_runs(

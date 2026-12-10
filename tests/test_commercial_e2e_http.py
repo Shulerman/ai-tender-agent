@@ -636,7 +636,7 @@ def test_discovery_active_search_and_run_details_mocked(monkeypatch):
     ]
 
     class _DummyClient:
-        def search(self, query: str, page: int = 1):
+        def search(self, query: str, page: int = 1, region=None):
             assert query == "абразивные круги"
             assert page == 1
             return mock_items

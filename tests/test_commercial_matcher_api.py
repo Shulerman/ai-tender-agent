@@ -1015,3 +1015,144 @@ def test_product_evidence_history_is_independent_from_supplier_offer_history(cli
         is not None
     )
     assert SupplierOfferVerificationDB.__table__.c.offer_id is not None
+
+
+def test_matcher_and_auto_select_pick_best_offer_across_many_suppliers(client, db):
+    tender, analysis, tender_analysis, requirement = create_scenario(db)
+    doc = db.get(TenderDocumentDB, requirement.document_id)
+    if doc is not None and tender is not None:
+        doc.tender_id = tender.id
+
+    product = ProductDB(
+        name=f"Товар N поставщиков {uuid.uuid4().hex}",
+        unit="шт.",
+        technical_attributes={
+            "diameter": {"value": 10, "unit": "mm"},
+            "material": "steel",
+        },
+    )
+    db.add(product)
+    db.flush()
+
+    suppliers = [
+        SupplierDB(name=f"Поставщик {idx} {uuid.uuid4().hex}")
+        for idx in range(1, 6)
+    ]
+    db.add_all(suppliers)
+    db.flush()
+
+    # 5 поставщиков: #1 дорогой, #2 не хватает остатка, #3 лучший подтверждённый, #4 дешевле но просрочен, #5 дороже #3
+    offers = [
+        SupplierOfferDB(
+            supplier_id=suppliers[0].id,
+            product_id=product.id,
+            price=200,
+            currency="RUB",
+            unit="шт.",
+            available_quantity=50,
+            delivery_cost=100,
+            delivery_time_days=3,
+            received_at=datetime.now(),
+            valid_until=datetime.now() + timedelta(days=10),
+            source_type="manual",
+            verification_status="Подтверждено",
+        ),
+        SupplierOfferDB(
+            supplier_id=suppliers[1].id,
+            product_id=product.id,
+            price=90,
+            currency="RUB",
+            unit="шт.",
+            available_quantity=5,
+            delivery_cost=0,
+            delivery_time_days=1,
+            received_at=datetime.now(),
+            valid_until=datetime.now() + timedelta(days=10),
+            source_type="manual",
+            verification_status="Подтверждено",
+        ),
+        SupplierOfferDB(
+            supplier_id=suppliers[2].id,
+            product_id=product.id,
+            price=120,
+            currency="RUB",
+            unit="шт.",
+            available_quantity=20,
+            delivery_cost=50,
+            delivery_time_days=2,
+            received_at=datetime.now(),
+            valid_until=datetime.now() + timedelta(days=10),
+            source_type="manual",
+            verification_status="Подтверждено",
+        ),
+        SupplierOfferDB(
+            supplier_id=suppliers[3].id,
+            product_id=product.id,
+            price=80,
+            currency="RUB",
+            unit="шт.",
+            available_quantity=100,
+            delivery_cost=0,
+            delivery_time_days=1,
+            received_at=datetime.now(),
+            valid_until=datetime.now() - timedelta(days=1),
+            source_type="manual",
+            verification_status="Подтверждено",
+        ),
+        SupplierOfferDB(
+            supplier_id=suppliers[4].id,
+            product_id=product.id,
+            price=135,
+            currency="RUB",
+            unit="шт.",
+            available_quantity=30,
+            delivery_cost=0,
+            delivery_time_days=1,
+            received_at=datetime.now(),
+            valid_until=datetime.now() + timedelta(days=10),
+            source_type="manual",
+            verification_status="Подтверждено",
+        ),
+    ]
+    db.add_all(offers)
+    db.commit()
+
+    run_resp = client.post(
+        f"/commercial/analyses/{analysis.id}/matches/run",
+        json={"tender_analysis_id": tender_analysis.id},
+    )
+    assert run_resp.status_code == 200, f"Unexpected status {run_resp.status_code}: {run_resp.text}"
+    run_id = run_resp.json()["id"]
+
+    match_obj = db.query(CommercialMatchDB).filter_by(
+        match_run_id=run_id,
+        product_id=product.id,
+    ).one()
+    match_obj.estimated_quantity = 10
+    db.commit()
+
+    auto_resp = client.post(
+        f"/commercial/analyses/{analysis.id}/matches/auto-select-offers",
+        json={"run_id": run_id, "require_verified": True},
+    )
+    assert auto_resp.status_code == 200
+    auto_data = auto_resp.json()
+    assert auto_data["selected_count"] == 1
+
+    picked_item = next(x for x in auto_data["items"] if x["match_id"] == match_obj.id)
+    assert picked_item["offer_id"] == offers[2].id
+    assert picked_item["estimated_unit_price"] == 120.0
+    assert picked_item["estimated_total_price"] == 1250.0
+    assert len(picked_item["alternatives"]) == 2
+
+    matches_resp = client.get(
+        f"/commercial/analyses/{analysis.id}/matches",
+        params={"run_id": run_id},
+    )
+    assert matches_resp.status_code == 200
+    full_matches = matches_resp.json()["full_matches"]
+    picked_match = next(m for m in full_matches if m["id"] == match_obj.id)
+    assert picked_match["offer_id"] == offers[2].id
+    assert len(picked_match["offers_comparison"]["ranked_offers"]) == 3
+
+
