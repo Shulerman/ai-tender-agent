@@ -2262,3 +2262,78 @@ def test_normalize_unit_quantity_rejects_invalid_quantity():
 
     with pytest.raises(ValueError, match="конечным неотрицательным"):
         normalize_unit_quantity(Decimal("-1"), "кг", "г")
+
+
+def test_select_best_offer_prefers_distinct_suppliers_in_alternatives(db, test_id):
+    from datetime import timedelta
+    from decimal import Decimal
+    from app.commercial.models import CommercialMatchDB
+    from app.commercial.service import (
+        select_best_supplier_offer_for_match,
+        verify_supplier_offer,
+    )
+
+    product, _ = upsert_product(
+        db,
+        {"name": f"Товар многих поставщиков-{test_id}", "unit": "шт."},
+    )
+    s1, _ = upsert_supplier(db, {"name": f"Поставщик 1-{test_id}"})
+    s2, _ = upsert_supplier(db, {"name": f"Поставщик 2-{test_id}"})
+    s3, _ = upsert_supplier(db, {"name": f"Поставщик 3-{test_id}"})
+    s4, _ = upsert_supplier(db, {"name": f"Поставщик 4-{test_id}"})
+
+    now_dt = datetime.now()
+    valid_until = now_dt + timedelta(days=30)
+
+    def make_offer(sup, price):
+        offer = create_supplier_offer(
+            db,
+            {
+                "supplier_id": sup.id,
+                "product_id": product.id,
+                "price": Decimal(price),
+                "currency": "RUB",
+                "unit": "шт.",
+                "available_quantity": Decimal("50"),
+                "delivery_time_days": 2,
+                "delivery_cost": Decimal("10"),
+                "received_at": now_dt,
+                "source_type": "Прайс-лист",
+                "valid_until": valid_until,
+            },
+        )
+        return offer
+
+    o1_best = make_offer(s1, "100")
+    o1_second = make_offer(s1, "105")
+    o2 = make_offer(s2, "110")
+    o3 = make_offer(s3, "120")
+    o4 = make_offer(s4, "130")
+
+    for offer in (o1_best, o1_second, o2, o3, o4):
+        verify_supplier_offer(db, offer.id, "Подтверждено")
+
+    analysis = create_test_analysis(db)
+    tender = db.query(TenderDB).filter_by(tender_id=analysis.tender_id).one()
+    _, tender_analysis, requirement = create_test_requirement(db, tender)
+
+    match = CommercialMatchDB(
+        analysis_id=analysis.id,
+        tender_requirement_id=requirement.id,
+        product_id=product.id,
+        estimated_quantity=Decimal("10"),
+        tender_requirement=requirement.requirement_text,
+        match_status="Полное соответствие",
+        match_score=100.0,
+        currency="RUB",
+        created_at=now_dt,
+    )
+    db.add(match)
+    db.flush()
+
+    picked = select_best_supplier_offer_for_match(db=db, match=match, require_verified=False)
+    assert picked is not None
+    assert picked["selected"]["offer"].id == o1_best.id
+    alt_supplier_ids = [alt["supplier_id"] for alt in picked["alternatives"]]
+    assert alt_supplier_ids == [s2.id, s3.id, s4.id]
+    assert o1_second.id not in [alt["offer_id"] for alt in picked["alternatives"]]
