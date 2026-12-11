@@ -1231,6 +1231,19 @@ def run_commercial_matcher(
             .all()
         )
 
+        from app.commercial.matcher import _normalize_name as _normalize_attr_name
+
+        product_norm_keys = {}
+        for prod in products:
+            attrs = prod.technical_attributes
+            keys = set()
+            if isinstance(attrs, dict):
+                for attr_name in attrs.keys():
+                    norm_k = _normalize_attr_name(attr_name)
+                    if norm_k:
+                        keys.add(norm_k)
+            product_norm_keys[prod.id] = keys
+
         statistics = {
             "requirements_total": len(requirements),
             "products_checked": 0,
@@ -1272,8 +1285,26 @@ def run_commercial_matcher(
             )
             quantity_result = parse_product_quantity(quantity_analysis)
 
+            req_norm_keys = {
+                norm_k
+                for attr_item in required_attributes
+                if (
+                    isinstance(attr_item, dict)
+                    and attr_item.get("is_required") is not False
+                    and isinstance(attr_item.get("name"), str)
+                    and attr_item["name"].strip()
+                )
+                for norm_k in [_normalize_attr_name(attr_item["name"])]
+                if norm_k
+            }
+
             for product in products:
                 statistics["products_checked"] += 1
+
+                prod_keys = product_norm_keys.get(product.id, set())
+                if not req_norm_keys or not prod_keys or req_norm_keys.isdisjoint(prod_keys):
+                    statistics["insufficient_data"] += 1
+                    continue
 
                 result = compare_product_to_requirement(
                     required_attributes,
