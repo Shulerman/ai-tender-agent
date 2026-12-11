@@ -582,3 +582,53 @@ def test_automatic_proposal_selects_lowest_landed_cost_not_lowest_unit_price(db)
     assert item.offer_id == best_offer.id
     assert proposal.status == "Готово"
     assert proposal.total_amount == 250
+
+
+def test_compare_supplier_offers_handles_n_suppliers(db):
+    from datetime import datetime, timedelta
+    from decimal import Decimal
+    from app.commercial.service import compare_supplier_offers
+
+    product = ProductDB(name="Тестовый товар N", unit="шт")
+    db.add(product)
+    db.flush()
+
+    now = datetime.now()
+    for idx in range(1, 31):
+        sup = SupplierDB(name=f"Поставщик {idx:02d}")
+        db.add(sup)
+        db.flush()
+
+        valid_until = now - timedelta(days=1) if idx % 10 == 0 else now + timedelta(days=14)
+        avail = Decimal("1") if idx % 7 == 0 else Decimal("100")
+        price = Decimal(str(200 - idx)) if idx <= 20 else Decimal(str(50 + idx))
+        delivery_cost = Decimal("500") if idx % 2 == 0 else Decimal("100")
+        days = 15 - (idx % 5)
+
+        offer = SupplierOfferDB(
+            product_id=product.id,
+            supplier_id=sup.id,
+            price=price,
+            currency="RUB",
+            unit="шт",
+            available_quantity=avail,
+            delivery_cost=delivery_cost,
+            delivery_time_days=days,
+            received_at=now,
+            source_type="manual",
+            verification_status="Подтверждено",
+            valid_until=valid_until,
+        )
+        db.add(offer)
+
+    db.commit()
+    res = compare_supplier_offers(db=db, product_id=product.id, required_quantity=Decimal("10"))
+    ranked = res["ranked_offers"]
+    assert len(ranked) > 15
+    keys = [
+        (item["landed_total"], item["offer"].delivery_time_days or 10**9, item["offer"].id)
+        for item in ranked
+    ]
+    assert keys == sorted(keys)
+    assert len(res["expired_offers"]) >= 2
+    assert len(res["unranked_offers"]) >= 3

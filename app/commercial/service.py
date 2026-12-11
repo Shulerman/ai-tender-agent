@@ -1645,6 +1645,8 @@ def compare_supplier_offers(
         )
         suppliers_by_id = {s.id: s for s in suppliers}
 
+    conversion_cache = {}
+
     for offer in offers:
         if offer.verification_status == "Отклонено":
             continue
@@ -1711,6 +1713,15 @@ def compare_supplier_offers(
             if not delivery_cost.is_finite() or delivery_cost < 0:
                 raise ValueError("Некорректная стоимость доставки")
 
+            conv_key = (offer.unit.strip(), product.unit.strip(), offer.supplier_id)
+            if conv_key not in conversion_cache:
+                conversion_cache[conv_key] = get_product_unit_conversion(
+                    db=db,
+                    product_id=product_id,
+                    source_unit=offer.unit,
+                    target_unit=product.unit,
+                    supplier_id=offer.supplier_id,
+                )
             available_target = normalize_unit_quantity(
                 quantity=available,
                 source_unit=offer.unit,
@@ -1718,12 +1729,21 @@ def compare_supplier_offers(
                 db=db,
                 product_id=product_id,
                 supplier_id=offer.supplier_id,
+                conversion=conversion_cache[conv_key],
             )
 
             if available_target < quantity:
                 add_unranked("Недостаточно товара у поставщика")
                 continue
 
+            if conv_key not in conversion_cache:
+                conversion_cache[conv_key] = get_product_unit_conversion(
+                    db=db,
+                    product_id=product_id,
+                    source_unit=offer.unit,
+                    target_unit=product.unit,
+                    supplier_id=offer.supplier_id,
+                )
             normalized_price = normalize_unit_price(
                 price=offer.price,
                 source_unit=offer.unit,
@@ -1731,6 +1751,7 @@ def compare_supplier_offers(
                 db=db,
                 product_id=product_id,
                 supplier_id=offer.supplier_id,
+                conversion=conversion_cache[conv_key],
             )
             if normalized_price <= 0:
                 add_unranked("Цена предложения должна быть больше нуля")

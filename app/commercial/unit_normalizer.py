@@ -70,6 +70,9 @@ def get_unit_definition(unit: str):
     return UNIT_DEFINITIONS.get(normalized)
 
 
+_UNSET = object()
+
+
 def normalize_unit_price(
     price,
     source_unit: str,
@@ -77,6 +80,7 @@ def normalize_unit_price(
     db=None,
     product_id: int = None,
     supplier_id: int = None,
+    conversion=_UNSET,
 ):
     """
     Пересчитывает цену за исходную единицу в цену за целевую единицу.
@@ -115,20 +119,21 @@ def normalize_unit_price(
     if source_name == target_name:
         return source_price
 
-    if db is None or product_id is None:
-        raise ValueError(
-            "Для пересчёта нестандартных единиц требуется товар и база данных"
+    if conversion is _UNSET:
+        if db is None or product_id is None:
+            raise ValueError(
+                "Для пересчёта нестандартных единиц требуется товар и база данных"
+            )
+
+        from app.commercial.service import get_product_unit_conversion
+
+        conversion = get_product_unit_conversion(
+            db=db,
+            product_id=product_id,
+            source_unit=source_unit,
+            target_unit=target_unit,
+            supplier_id=supplier_id,
         )
-
-    from app.commercial.service import get_product_unit_conversion
-
-    conversion = get_product_unit_conversion(
-        db=db,
-        product_id=product_id,
-        source_unit=source_unit,
-        target_unit=target_unit,
-        supplier_id=supplier_id,
-    )
 
     if conversion is None:
         raise ValueError(
@@ -150,6 +155,7 @@ def normalize_unit_quantity(
     db=None,
     product_id: int = None,
     supplier_id: int = None,
+    conversion=_UNSET,
 ):
     """Пересчитывает количество из исходной единицы в целевую."""
 
@@ -178,20 +184,21 @@ def normalize_unit_quantity(
     if source_name == target_name:
         return amount
 
-    if db is None or product_id is None:
-        raise ValueError(
-            "Для пересчёта нестандартных единиц требуется товар и база данных"
+    if conversion is _UNSET:
+        if db is None or product_id is None:
+            raise ValueError(
+                "Для пересчёта нестандартных единиц требуется товар и база данных"
+            )
+
+        from app.commercial.service import get_product_unit_conversion
+
+        conversion = get_product_unit_conversion(
+            db=db,
+            product_id=product_id,
+            source_unit=source_unit,
+            target_unit=target_unit,
+            supplier_id=supplier_id,
         )
-
-    from app.commercial.service import get_product_unit_conversion
-
-    conversion = get_product_unit_conversion(
-        db=db,
-        product_id=product_id,
-        source_unit=source_unit,
-        target_unit=target_unit,
-        supplier_id=supplier_id,
-    )
     if conversion is None:
         raise ValueError(
             f"Не найден коэффициент пересчёта: {source_unit} → {target_unit}"

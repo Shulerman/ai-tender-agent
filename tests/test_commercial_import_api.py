@@ -2138,3 +2138,39 @@ def test_product_duplicates_api_uses_technical_attributes_and_skips_reviewed_pai
     ]
     assert matches_after_review == []
 
+
+def test_delivery_day_type_normalization_and_invalid_row_error(tmp_path):
+    from openpyxl import Workbook
+    from app.commercial.excel_importer import parse_price_list
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Прайс"
+    ws.append(["Артикул", "Наименование", "Цена", "Валюта", "Ед. изм.", "Тип дней"])
+    ws.append(["A-1", "Товар раб", 100, "RUB", "шт.", "рабочих"])
+    ws.append(["A-2", "Товар кал", 110, "RUB", "шт.", "календарный день"])
+    ws.append(["A-3", "Товар пусто", 120, "RUB", "шт.", ""])
+    ws.append(["A-4", "Товар брак", 130, "RUB", "шт.", "непонятный_тип"])
+
+    file_path = tmp_path / "days.xlsx"
+    wb.save(file_path)
+
+    res = parse_price_list(
+        file_path,
+        {
+            "article_number": 1,
+            "name": 2,
+            "price": 3,
+            "currency": 4,
+            "unit": 5,
+            "delivery_time_day_type": 6,
+        },
+    )
+    assert res["imported_count"] == 3
+    assert res["error_count"] == 1
+    assert [x["delivery_time_day_type"] for x in res["items"]] == [
+        "рабочие",
+        "календарные",
+        "не указано",
+    ]
+    assert "Неизвестный тип дней срока поставки" in res["errors"][0]["error"]
