@@ -1052,6 +1052,18 @@ def select_best_supplier_offer_for_match(
     match.estimated_total_price = total_price
     match.currency = "RUB"
 
+    distinct_by_supplier = []
+    seen_suppliers = {best_offer.supplier_id} if getattr(best_offer, "supplier_id", None) is not None else set()
+    overflow_items = []
+    for item in candidates[1:]:
+        sid = getattr(item["offer"], "supplier_id", None)
+        if sid is not None and sid not in seen_suppliers:
+            seen_suppliers.add(sid)
+            distinct_by_supplier.append(item)
+        else:
+            overflow_items.append(item)
+
+    prioritized_alts = (distinct_by_supplier + overflow_items)[:3]
     backup_suppliers = [
         {
             "offer_id": item["offer"].id,
@@ -1063,7 +1075,7 @@ def select_best_supplier_offer_for_match(
             "delivery_time_days": item["offer"].delivery_time_days,
             "verification_status": item["verification_status"],
         }
-        for item in candidates[1:4]
+        for item in prioritized_alts
     ]
 
     return {
