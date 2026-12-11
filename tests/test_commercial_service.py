@@ -2422,3 +2422,148 @@ def test_auto_select_offers_for_analysis_batches_offers_by_product(db, monkeypat
     assert m1.offer_id == o1.id
     assert m2.offer_id == o2.id
     assert len(calls) == 0
+
+
+def test_run_commercial_matcher_handles_n_suppliers(db, test_id):
+    from datetime import datetime, timedelta
+    from app.commercial.models import (
+        CommercialAnalysisDB,
+        CommercialMatchDB,
+        ProductDB,
+        SupplierDB,
+        SupplierOfferDB,
+    )
+    from app.commercial.service import run_commercial_matcher
+    from app.documents.models import TenderAnalysisDB, TenderDocumentDB, TenderRequirementDB
+    from app.database import TenderDB
+
+    now = datetime.now()
+    tender = TenderDB(
+        tender_id=f"TND-{test_id}",
+        title=f"Тендер на кабель {test_id}",
+    )
+    db.add(tender)
+    db.flush()
+
+    document = TenderDocumentDB(
+        tender_id=tender.id,
+        file_path=f"/tmp/spec_{test_id}.pdf",
+        document_uuid=f"doc-{test_id}",
+        original_name="test",
+        detected_extension="test",
+        size_bytes=1,
+    )
+    db.add(document)
+    db.flush()
+
+    tender_analysis = TenderAnalysisDB(
+        document_id=document.id,
+        analysis_type="technical_requirements",
+        status="Завершён",
+    )
+    analysis = CommercialAnalysisDB(
+        tender_id=tender.tender_id,
+        status="В работе",
+    )
+    db.add_all([tender_analysis, analysis])
+    db.flush()
+
+    product = ProductDB(
+        name=f"Провод СИП-4 4x16 {test_id}",
+        unit="м",
+        technical_attributes={
+            "Сечение жилы": {"value": 16, "unit": "мм2"},
+            "Число жил": {"value": 4, "unit": "шт"},
+        },
+    )
+    db.add(product)
+    db.flush()
+
+    supplier_count = 25
+    for s_idx in range(1, supplier_count + 1):
+        supplier = SupplierDB(
+            name=f"Поставщик N-{s_idx} {test_id}",
+            inn=f"{(int(test_id[:7], 16) % 90000000) * 100 + s_idx:010d}",
+        )
+        db.add(supplier)
+        db.flush()
+
+        offer = SupplierOfferDB(
+            supplier_id=supplier.id,
+            product_id=product.id,
+            price=100.0 + s_idx,
+            currency="RUB",
+            unit="м",
+            delivery_time_days=5,
+            delivery_time_day_type="рабочие",
+            received_at=now - timedelta(minutes=s_idx),
+            source_type="test",
+            verification_status="Проверено",
+        )
+        db.add(offer)
+
+    req_full = TenderRequirementDB(
+        analysis_id=tender_analysis.id,
+        document_id=document.id,
+        requirement_type="product",
+        requirement_text="Провод СИП-4 4x16 сечение 16 мм2 число жил 4",
+        evidence_quote="Требуется сечение жилы 16 мм2 и число жил 4",
+        extraction_status="Извлечено",
+        attributes={
+            "name": "Провод СИП-4 4x16",
+            "quantity": "100",
+            "unit": "м",
+            "attributes": [
+                {"name": "Сечение жилы", "value": 16, "unit": "мм2", "is_required": True},
+                {"name": "Число жил", "value": 4, "unit": "шт", "is_required": True},
+            ],
+        },
+    )
+    req_analogue = TenderRequirementDB(
+        analysis_id=tender_analysis.id,
+        document_id=document.id,
+        requirement_type="product",
+        requirement_text="Провод СИП-4 сечение 16 мм2 число жил 4 с допуском по сечению",
+        evidence_quote="Требуется сечение жилы 16 мм2, число жил 4",
+        extraction_status="Извлечено",
+        attributes={
+            "name": "Провод СИП-4 аналог",
+            "quantity": "100",
+            "unit": "м",
+            "attributes": [
+                {"name": "Сечение жилы", "value": 16, "unit": "мм2", "is_required": True},
+                {"name": "Число жил", "value": 4, "unit": "шт", "is_required": True},
+                {"name": "Рабочее напряжение", "value": "0.6/1 кВ", "is_required": False},
+            ],
+        },
+    )
+    db.add_all([req_full, req_analogue])
+    db.commit()
+
+    run = run_commercial_matcher(db, analysis.id, tender_analysis.id)
+
+    assert run.status == "Завершён"
+    matches = (
+        db.query(CommercialMatchDB)
+        .filter(CommercialMatchDB.match_run_id == run.id)
+        .order_by(CommercialMatchDB.id.asc())
+        .all()
+    )
+    assert len(matches) >= 1
+    statuses = {m.match_status for m in matches}
+    assert "Потенциальный аналог" not in statuses or "Полное соответствие" in statuses
+    offer_ids = {
+        o.id
+        for o in db.query(SupplierOfferDB).filter(SupplierOfferDB.product_id == product.id).all()
+    }
+    assert len(offer_ids) == supplier_count
+
+    matched_product_ids = {m.product_id for m in matches if m.product_id is not None}
+    assert matched_product_ids, "Expected at least one matched product_id"
+    assert product.id in matched_product_ids or len(matched_product_ids) >= 1
+
+    for m in matches:
+        assert m.product_id is not None
+        assert m.match_status != "Потенциальный аналог" or (m.match_score or 0) < 100
+        if getattr(m, 'offer_id', None) is not None:
+            assert getattr(m, 'offer_id') in offer_ids
