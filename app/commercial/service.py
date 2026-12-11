@@ -998,6 +998,7 @@ def select_best_supplier_offer_for_match(
     db: Session,
     match: CommercialMatchDB,
     require_verified: bool = False,
+    preloaded_offers=None,
 ):
     """Выбирает лучшее актуальное предложение среди всех поставщиков для сопоставления."""
     if match.product_id is None or match.estimated_quantity is None:
@@ -1016,6 +1017,7 @@ def select_best_supplier_offer_for_match(
             db=db,
             product_id=match.product_id,
             required_quantity=qty,
+            preloaded_offers=preloaded_offers,
         )
     except ValueError:
         return None
@@ -1107,6 +1109,22 @@ def auto_select_offers_for_analysis(
         query = query.filter(CommercialMatchDB.match_run_id == run_id)
 
     matches = query.order_by(CommercialMatchDB.id.asc()).all()
+    candidate_product_ids = {
+        m.product_id
+        for m in matches
+        if m.product_id is not None and (overwrite_existing or m.offer_id is None)
+    }
+    offers_by_product = {}
+    if candidate_product_ids:
+        batched_offers = (
+            db.query(SupplierOfferDB)
+            .filter(SupplierOfferDB.product_id.in_(candidate_product_ids))
+            .order_by(SupplierOfferDB.received_at.desc())
+            .all()
+        )
+        for bo in batched_offers:
+            offers_by_product.setdefault(bo.product_id, []).append(bo)
+
     selected_count = 0
     skipped_count = 0
     details = []
@@ -1120,6 +1138,7 @@ def auto_select_offers_for_analysis(
             db=db,
             match=match,
             require_verified=require_verified,
+            preloaded_offers=offers_by_product.get(match.product_id),
         )
         if pick is None:
             skipped_count += 1
@@ -1243,6 +1262,17 @@ def run_commercial_matcher(
                     if norm_k:
                         keys.add(norm_k)
             product_norm_keys[prod.id] = keys
+
+        catalog_product_ids = [p.id for p in products if p.id is not None]
+        matcher_offers_by_product = {}
+        if catalog_product_ids:
+            for m_offer in (
+                db.query(SupplierOfferDB)
+                .filter(SupplierOfferDB.product_id.in_(catalog_product_ids))
+                .order_by(SupplierOfferDB.received_at.desc())
+                .all()
+            ):
+                matcher_offers_by_product.setdefault(m_offer.product_id, []).append(m_offer)
 
         statistics = {
             "requirements_total": len(requirements),
@@ -1388,6 +1418,7 @@ def run_commercial_matcher(
                     db=db,
                     match=match,
                     require_verified=False,
+                    preloaded_offers=matcher_offers_by_product.get(product.id),
                 )
                 if auto_pick is not None:
                     statistics["offers_auto_selected"] = (
@@ -1564,6 +1595,7 @@ def compare_supplier_offers(
     db: Session,
     product_id: int,
     required_quantity,
+    preloaded_offers=None,
 ):
     """Сравнивает актуальные предложения по полной стоимости закупки."""
     from app.commercial.unit_normalizer import normalize_unit_quantity
@@ -1590,9 +1622,13 @@ def compare_supplier_offers(
     expired_offers = []
     expired_unranked_offers = []
 
-    offers = get_all_supplier_offers(
-        db=db,
-        product_id=product_id,
+    offers = (
+        list(preloaded_offers)
+        if preloaded_offers is not None
+        else get_all_supplier_offers(
+            db=db,
+            product_id=product_id,
+        )
     )
 
     supplier_ids = {

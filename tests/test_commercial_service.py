@@ -2337,3 +2337,88 @@ def test_select_best_offer_prefers_distinct_suppliers_in_alternatives(db, test_i
     alt_supplier_ids = [alt["supplier_id"] for alt in picked["alternatives"]]
     assert alt_supplier_ids == [s2.id, s3.id, s4.id]
     assert o1_second.id not in [alt["offer_id"] for alt in picked["alternatives"]]
+def test_auto_select_offers_for_analysis_batches_offers_by_product(db, monkeypatch):
+    from datetime import timedelta
+    from decimal import Decimal
+    from app.commercial.models import (
+        CommercialAnalysisDB,
+        CommercialMatchDB,
+        ProductDB,
+        SupplierDB,
+        SupplierOfferDB,
+    )
+    import app.commercial.service as comm_svc
+
+    from uuid import uuid4
+    supplier = SupplierDB(name="Поставщик Батч", inn=f"77{uuid4().hex[:8]}")
+    p1 = ProductDB(name="Товар Батч 1", unit="шт")
+    p2 = ProductDB(name="Товар Батч 2", unit="шт")
+    db.add_all([supplier, p1, p2])
+    db.flush()
+
+    now = datetime.now()
+    o1 = SupplierOfferDB(
+        supplier_id=supplier.id,
+        product_id=p1.id,
+        price=Decimal("100.00"),
+        currency="RUB",
+        unit="шт",
+        available_quantity=Decimal("50"),
+        delivery_cost=Decimal("10.00"),
+        delivery_time_days=2,
+        source_type="manual",
+        verification_status="Подтверждено",
+        valid_until=now + timedelta(days=10),
+        received_at=now,
+    )
+    o2 = SupplierOfferDB(
+        supplier_id=supplier.id,
+        product_id=p2.id,
+        price=Decimal("200.00"),
+        currency="RUB",
+        unit="шт",
+        available_quantity=Decimal("50"),
+        delivery_cost=Decimal("20.00"),
+        delivery_time_days=3,
+        source_type="manual",
+        verification_status="Подтверждено",
+        valid_until=now + timedelta(days=10),
+        received_at=now,
+    )
+    analysis = CommercialAnalysisDB(tender_id="T-BATCH-001", status="Черновик")
+    db.add_all([o1, o2, analysis])
+    db.flush()
+
+    m1 = CommercialMatchDB(
+        analysis_id=analysis.id,
+        product_id=p1.id,
+        estimated_quantity=Decimal("2"),
+        tender_requirement="Позиция 1",
+        match_status="Полное соответствие",
+        currency="RUB",
+    )
+    m2 = CommercialMatchDB(
+        analysis_id=analysis.id,
+        product_id=p2.id,
+        estimated_quantity=Decimal("1"),
+        tender_requirement="Позиция 2",
+        match_status="Полное соответствие",
+        currency="RUB",
+    )
+    db.add_all([m1, m2])
+    db.commit()
+
+    calls = []
+    orig_get_all = comm_svc.get_all_supplier_offers
+
+    def guarded_get_all(*args, **kwargs):
+        calls.append((args, kwargs))
+        return orig_get_all(*args, **kwargs)
+
+    monkeypatch.setattr(comm_svc, "get_all_supplier_offers", guarded_get_all)
+
+    res = comm_svc.auto_select_offers_for_analysis(db=db, analysis_id=analysis.id)
+    assert res["selected_count"] == 2
+    assert m1.offer_id == o1.id
+    assert m2.offer_id == o2.id
+    assert len(calls) == 0
