@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from openpyxl import Workbook
 from sqlalchemy import event
 
-from app.database import SessionLocal
+from app.database import Base, SessionLocal, engine
 from app.commercial.models import (
     SupplierDB,
     ProductDB,
@@ -21,6 +21,12 @@ from app.commercial.models import (
     ProductDuplicateReviewDB,
 )
 from app import main as main_module
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _init_commercial_import_schema():
+    Base.metadata.create_all(bind=engine)
+    yield
 
 
 @pytest.fixture
@@ -2131,3 +2137,4 @@ def test_product_duplicates_api_uses_technical_attributes_and_skips_reviewed_pai
         and token in group["match_value"]
     ]
     assert matches_after_review == []
+
