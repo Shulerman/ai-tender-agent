@@ -1,3 +1,4 @@
+import pytest
 from types import SimpleNamespace
 
 from app.documents.analysis_service import (
@@ -203,3 +204,64 @@ def test_semantic_evidence_status_requires_all_evidence_to_confirm():
     assert _semantic_evidence_status({
         "evidence": [{"relevance_status": "Противоречит"}]
     }) == "Противоречит"
+
+@pytest.mark.asyncio
+async def test_analyze_and_save_marks_failed_on_analyzer_error(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.database import Base
+    from app.documents.analysis_service import analyze_and_save_document_requirements
+    from app.documents.models import DocumentChunkDB, TenderAnalysisDB, TenderDocumentDB
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine)
+    session = SessionLocal()
+
+    try:
+        doc = TenderDocumentDB(
+            document_uuid="doc-fail-001",
+            tender_id=None,
+            original_name="tz_fail.docx",
+            file_path="data/test_tz_fail.docx",
+            file_hash="hash_tz_fail_001",
+            detected_extension=".docx",
+            size_bytes=128,
+        )
+        session.add(doc)
+        session.commit()
+        session.refresh(doc)
+
+        chunk = DocumentChunkDB(
+            locator_type="paragraph",
+            document_id=doc.id,
+            sequence_number=1,
+            text="Требование к поставке оборудования.",
+        )
+        session.add(chunk)
+        session.commit()
+
+        async def _boom(_text):
+            raise RuntimeError("LLM timeout")
+
+        monkeypatch.setattr(
+            "app.documents.analysis_service.analyze_technical_requirements",
+            _boom,
+        )
+
+        with pytest.raises(RuntimeError, match="LLM timeout"):
+            await analyze_and_save_document_requirements(session, doc.id)
+
+        analyses = (
+            session.query(TenderAnalysisDB)
+            .filter(TenderAnalysisDB.document_id == doc.id)
+            .all()
+        )
+        assert len(analyses) == 1
+        assert analyses[0].status == "Ошибка"
+        assert "LLM timeout" in (analyses[0].error or "")
+        assert analyses[0].completed_at is not None
+    finally:
+        session.close()
+        engine.dispose()

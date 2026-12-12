@@ -259,3 +259,45 @@ def test_collect_tender_documents_playwright_fallback(monkeypatch, tmp_path):
         db.close()
         test_engine.dispose()
         clear_session_cache()
+
+
+def test_extract_zip_child_documents_filters_unsafe_paths_and_formats(monkeypatch, tmp_path):
+    from pathlib import Path
+    import zipfile
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.database import Base
+    from app.documents.models import TenderDocumentDB
+    import app.tenders.eis_documents as eis_docs
+
+    docs_dir = tmp_path / "eis_docs"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(eis_docs, "EIS_DOCUMENTS_DIR", docs_dir)
+
+    archive_path = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(archive_path, "w") as zf:
+        zf.writestr("../evil.txt", b"traversal")
+        zf.writestr("script.exe", b"MZ-binary")
+        zf.writestr("nested/spec.docx", b"valid specification text")
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine)
+    session = SessionLocal()
+
+    try:
+        docs = eis_docs._extract_zip_child_documents(
+            session,
+            tender_id=None,
+            archive_path=archive_path,
+            parent_original_name="bundle.zip",
+        )
+        assert len(docs) == 1
+        assert docs[0].original_name.endswith("spec.docx")
+        assert Path(docs[0].file_path).exists()
+        assert not (tmp_path / "evil.txt").exists()
+        assert session.query(TenderDocumentDB).count() == 1
+    finally:
+        session.close()
+        engine.dispose()
