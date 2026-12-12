@@ -1315,3 +1315,137 @@ def test_import_rejects_second_catalog_product_for_pending_supplier_mapping(
     assert result["matched_offers"] == 1
     assert result["unmatched_rows"] == 1
 
+
+
+def test_import_and_manual_match_handles_n_suppliers(db, tmp_path, monkeypatch):
+    """Проверяет import_price_list и match_import_row для 12 поставщиков без жёстких лимитов."""
+    import uuid
+    from decimal import Decimal
+    from app.commercial.import_service import import_price_list, match_import_row
+    from app.commercial.models import (
+        PriceListImportRowDB,
+        ProductDB,
+        SupplierDB,
+        SupplierOfferDB,
+        SupplierProductMappingDB,
+    )
+
+    tid = uuid.uuid4().hex[:8]
+    supplier_count = 12
+
+    auto_product = ProductDB(
+        name=f"Авто-товар {tid}",
+        article_number=f"CAT-AUTO-{tid}",
+        unit="шт.",
+    )
+    manual_product = ProductDB(
+        name=f"Ручной-товар {tid}",
+        article_number=f"CAT-MAN-{tid}",
+        unit="шт.",
+    )
+    db.add_all([auto_product, manual_product])
+    db.commit()
+    db.refresh(auto_product)
+    db.refresh(manual_product)
+
+    created_suppliers = []
+    for idx in range(1, supplier_count + 1):
+        sup = SupplierDB(
+            name=f"Поставщик {idx} {tid}",
+            inn=f"{(int(tid, 16) % 80000000) + idx:010d}",
+        )
+        db.add(sup)
+        db.commit()
+        db.refresh(sup)
+        created_suppliers.append(sup)
+
+    mapping_for_call = {}
+    current_payload = {}
+
+    def _fake_parse(*args, **kwargs):
+        return current_payload
+
+    monkeypatch.setattr("app.commercial.import_service.parse_price_list", _fake_parse)
+    monkeypatch.setattr(
+        "app.commercial.import_service._get_raw_rows",
+        lambda *args, **kwargs: {
+            2: ["ROW-2", auto_product.name, str(100 + 1)],
+            3: [f"SUP-MAN-{tid}", manual_product.name, str(200 + 1)],
+        },
+    )
+
+    for idx, sup in enumerate(created_suppliers, start=1):
+        xlsx_path = tmp_path / f"price_{tid}_{idx}.xlsx"
+        xlsx_path.write_bytes(b"mock-xlsx")
+        current_payload = {
+            "file_name": xlsx_path.name,
+            "sheet_name": "Прайс",
+            "items": [
+                {
+                    "source_row": 2,
+                    "source_name": auto_product.name,
+                    "source_article_number": f"SUP-AUTO-{idx}-{tid}",
+                    "name": auto_product.name,
+                    "article_number": auto_product.article_number,
+                    "price": Decimal(str(100 + idx)),
+                    "currency": "RUB",
+                    "unit": "шт.",
+                    "available_quantity": Decimal("50"),
+                    "valid_until": None,
+                    "delivery_time_days": idx,
+                },
+                {
+                    "source_row": 3,
+                    "source_name": manual_product.name,
+                    "source_article_number": f"SUP-MAN-{tid}",
+                    "name": f"Неизвестная позиция {idx} {tid}",
+                    "article_number": None,
+                    "price": Decimal(str(200 + idx)),
+                    "currency": "RUB",
+                    "unit": "шт.",
+                    "available_quantity": Decimal("30"),
+                    "valid_until": None,
+                    "delivery_time_days": idx + 1,
+                },
+            ],
+            "errors": [],
+        }
+
+        res = import_price_list(
+            db,
+            supplier_id=sup.id,
+            file_path=str(xlsx_path),
+            column_mapping=mapping_for_call,
+            header_row=1,
+            sheet_name="Прайс",
+        )
+        assert res["matched_offers"] == 1
+        assert res["unmatched_rows"] == 1
+
+        pending_row = (
+            db.query(PriceListImportRowDB)
+            .filter_by(import_id=res["import_id"], source_row=3)
+            .one()
+        )
+        assert pending_row.status == "Требует сопоставления"
+
+        match_res = match_import_row(
+            db,
+            import_id=res["import_id"],
+            row_id=pending_row.id,
+            product_id=manual_product.id,
+        )
+        assert match_res["product_id"] == manual_product.id
+        assert match_res["status"] == "Сопоставлен"
+
+    all_auto_offers = db.query(SupplierOfferDB).filter_by(product_id=auto_product.id).all()
+    all_manual_offers = db.query(SupplierOfferDB).filter_by(product_id=manual_product.id).all()
+    all_manual_mappings = (
+        db.query(SupplierProductMappingDB)
+        .filter_by(normalized_supplier_article_number=f"sup-man-{tid}".lower())
+        .all()
+    )
+
+    assert len({o.supplier_id for o in all_auto_offers}) == supplier_count
+    assert len({o.supplier_id for o in all_manual_offers}) == supplier_count
+    assert len({m.supplier_id for m in all_manual_mappings}) == supplier_count
