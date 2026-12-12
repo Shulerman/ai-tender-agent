@@ -1358,16 +1358,27 @@ def suggest_catalog_analogs_for_analysis(
     )
 
     products = db.query(ProductDB).all()
+    from datetime import datetime as _dt
+    _now = _dt.now()
     offers = (
         db.query(SupplierOfferDB)
-        .filter(SupplierOfferDB.price.isnot(None))
+        .filter(
+            SupplierOfferDB.price.isnot(None),
+            SupplierOfferDB.verification_status != "Отклонено",
+        )
         .order_by(SupplierOfferDB.price.asc(), SupplierOfferDB.id.asc())
         .all()
     )
     cheapest_offer_by_product: dict[int, SupplierOfferDB] = {}
+    fallback_offer_by_product: dict[int, SupplierOfferDB] = {}
     for off in offers:
-        if off.product_id not in cheapest_offer_by_product:
+        is_expired = off.valid_until is not None and off.valid_until < _now
+        if not is_expired and off.product_id not in cheapest_offer_by_product:
             cheapest_offer_by_product[off.product_id] = off
+        elif off.product_id not in fallback_offer_by_product:
+            fallback_offer_by_product[off.product_id] = off
+    for pid, off in fallback_offer_by_product.items():
+        cheapest_offer_by_product.setdefault(pid, off)
 
     suggestions = []
     req_ids = [
@@ -2179,12 +2190,16 @@ def _matcher_run_payload(run):
     }
 
 
-def _matcher_result_payload(db, match):
-    product = db.get(ProductDB, match.product_id) if match.product_id else None
+def _matcher_result_payload(db, match, preloaded_product=None, preloaded_requirement=None):
+    product = preloaded_product if preloaded_product is not None else (db.get(ProductDB, match.product_id) if match.product_id else None)
     requirement = (
-        db.get(TenderRequirementDB, match.tender_requirement_id)
-        if match.tender_requirement_id
-        else None
+        preloaded_requirement
+        if preloaded_requirement is not None
+        else (
+            db.get(TenderRequirementDB, match.tender_requirement_id)
+            if match.tender_requirement_id
+            else None
+        )
     )
 
     return {
@@ -2831,11 +2846,29 @@ def get_commercial_analysis_matches(
         .all()
     )
 
+    preloaded_products = {
+        p.id: p
+        for p in db.query(ProductDB).filter(
+            ProductDB.id.in_({m.product_id for m in matches if m.product_id})
+        ).all()
+    } if matches else {}
+    preloaded_requirements = {
+        r.id: r
+        for r in db.query(TenderRequirementDB).filter(
+            TenderRequirementDB.id.in_({m.tender_requirement_id for m in matches if m.tender_requirement_id})
+        ).all()
+    } if matches else {}
+
     full_matches = []
     potential_analogues = []
 
     for match in matches:
-        item = _matcher_result_payload(db, match)
+        item = _matcher_result_payload(
+            db,
+            match,
+            preloaded_product=preloaded_products.get(match.product_id),
+            preloaded_requirement=preloaded_requirements.get(match.tender_requirement_id),
+        )
         item["offers_comparison"] = _match_offers_comparison_payload(
             db,
             match,

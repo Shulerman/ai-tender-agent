@@ -327,7 +327,7 @@ def compare_product_to_requirement(requirement_attributes, product_attributes):
     is_candidate = status in ("Полное соответствие", "Потенциальный аналог")
 
     return {
-        "is_candidate": confirmed_count > 0,
+        "is_candidate": is_candidate,
         "match_status": status,
         "match_score": score,
         "summary_counts": {
