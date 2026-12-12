@@ -1,0 +1,385 @@
+{
+  "name": "AI Tender Agent — Tender Processing Pipeline",
+  "nodes": [
+    {
+      "id": "trigger-schedule",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        200,
+        300
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "list-tenders",
+      "name": "List Tenders",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        420,
+        300
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{$env.TENDER_API_BASE_URL}}/tenders",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "limit",
+              "value": "20"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "get-summary",
+      "name": "Get Tender Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        640,
+        300
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{$env.TENDER_API_BASE_URL}}/tenders/{{$json.tender_id}}/summary"
+      }
+    },
+    {
+      "id": "has-comm-analysis",
+      "name": "Has Commercial Analysis",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        860,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-comm-id",
+              "leftValue": "={{$json.commercial_analysis && .$json.commercial_analysis.id}}",
+              "rightValue": "",
+              "operator": {
+                "type": "any",
+                "operation": "exists"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "run-matches",
+      "name": "Run Commercial Matches",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1220,
+        140
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.TENDER_API_BASE_URL}}/commercial/analyses/{{$('Get Tender Summary').item.json.commercial_analysis.id}}/matches/run",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { \"tender_analysis_id\": $('Get Tender Summary').item.json.tender_analysis.id } }}"
+      }
+    },
+    {
+      "id": "auto-select-offers",
+      "name": "Auto Select Offers",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1420,
+        180
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.TENDER_API_BASE_URL}}/commercial/analyses/{{$('Get Tender Summary').item.json.commercial_analysis.id}}/matches/auto-select-offers",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{}"
+      }
+    },
+    {
+      "id": "calculate-analysis",
+      "name": "Calculate Commercial Analysis",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1620,
+        180
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.TENDER_API_BASE_URL}}/commercial/analyses/{{$('Get Tender Summary').item.json.commercial_analysis.id}}/calculate",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { \"contract_revenue\": $('Get Tender Summary').item.json.tender.price ?? 0, \"additional_costs\": 0 } }}"
+      }
+    },
+    {
+      "id": "format-summary",
+      "name": "Format Summary",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2020,
+        220
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "name": "tender_id",
+              "value": "={{($('Refresh Tender Summary').item.json.tender || $('Get Tender Summary').item.json.tender).tender_id}}",
+              "type": "string"
+            },
+            {
+              "name": "analysis_id",
+              "value": "={{($('Refresh Tender Summary').item.json.commercial_analysis || $('Get Tender Summary').item.json.commercial_analysis) ? ($('Refresh Tender Summary').item.json.commercial_analysis || $('Get Tender Summary').item.json.commercial_analysis).id : null}}",
+              "type": "number"
+            },
+            {
+              "name": "analysis_status",
+              "value": "={{($('Refresh Tender Summary').item.json.commercial_analysis || $('Get Tender Summary').item.json.commercial_analysis) ? ($('Refresh Tender Summary').item.json.commercial_analysis || $('Get Tender Summary').item.json.commercial_analysis).status : 'Нет анализа'}}",
+              "type": "string"
+            },
+            {
+              "name": "total_purchase_cost",
+              "value": "={{($('Refresh Tender Summary').item.json.commercial_analysis || $('Get Tender Summary').item.json.commercial_analysis) ? ($('Refresh Tender Summary').item.json.commercial_analysis || $('Get Tender Summary').item.json.commercial_analysis).total_purchase_cost : null}}",
+              "type": "number"
+            },
+            {
+              "name": "gross_profit",
+              "value": "={{($('Refresh Tender Summary').item.json.commercial_analysis || $('Get Tender Summary').item.json.commercial_analysis) ? ($('Refresh Tender Summary').item.json.commercial_analysis || $('Get Tender Summary').item.json.commercial_analysis).gross_profit : null}}",
+              "type": "number"
+            },
+            {
+              "name": "matches_total",
+              "value": "={{($('Refresh Tender Summary').item.json.commercial_analysis || $('Get Tender Summary').item.json.commercial_analysis) && ($('Refresh Tender Summary').item.json.commercial_analysis || $('Get Tender Summary').item.json.commercial_analysis).matches ? ($('Refresh Tender Summary').item.json.commercial_analysis || $('Get Tender Summary').item.json.commercial_analysis).matches.total : 0}}",
+              "type": "number"
+            },
+            {
+              "name": "summary",
+              "value": "={{ 'Тендер ' + (($('Refresh Tender Summary').item.json.tender || $('Get Tender Summary').item.json.tender).tender_id || '') + ' | анализ #' + ((($('Refresh Tender Summary').item.json.commercial_analysis || $('Get Tender Summary').item.json.commercial_analysis) && ($('Refresh Tender Summary').item.json.commercial_analysis || $('Get Tender Summary').item.json.commercial_analysis).id) || '-') + ' | статус: ' + ((($('Refresh Tender Summary').item.json.commercial_analysis || $('Get Tender Summary').item.json.commercial_analysis) && ($('Refresh Tender Summary').item.json.commercial_analysis || $('Get Tender Summary').item.json.commercial_analysis).status) || 'нет анализа') + ' | закупка: ' + ((($('Refresh Tender Summary').item.json.commercial_analysis || $('Get Tender Summary').item.json.commercial_analysis) && ($('Refresh Tender Summary').item.json.commercial_analysis || $('Get Tender Summary').item.json.commercial_analysis).total_purchase_cost) ?? 'неполные данные') }",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "refresh-summary",
+      "name": "Refresh Tender Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1820,
+        180
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{$env.TENDER_API_BASE_URL}}/tenders/{{$('Get Tender Summary').item.json.tender.tender_id}}/summary"
+      }
+    },
+    {
+      "id": "send-summary-webhook",
+      "name": "Send Summary Webhook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2240,
+        220
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.TENDER_NOTIFY_WEBHOOK_URL}}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { \"tender_id\": $json.tender_id, \"analysis_id\": $json.analysis_id, \"analysis_status\": $json.analysis_status, \"total_purchase_cost\": $json.total_purchase_cost, \"gross_profit\": $json.gross_profit, \"matches_total\": $json.matches_total, \"summary\": $json.summary } }}"
+      }
+    },
+    {
+      "id": "has-tender-analysis",
+      "name": "Has Tender Analysis",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1020,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-ta-id",
+              "leftValue": "={{$('Get Tender Summary').item.json.tender_analysis && $('Get Tender Summary').item.json.tender_analysis.id}}",
+              "rightValue": "",
+              "operator": {
+                "type": "any",
+                "operation": "exists"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "List Tenders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List Tenders": {
+      "main": [
+        [
+          {
+            "node": "Get Tender Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Tender Summary": {
+      "main": [
+        [
+          {
+            "node": "Has Commercial Analysis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Commercial Analysis": {
+      "main": [
+        [
+          {
+            "node": "Calculate Commercial Analysis",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Has Tender Analysis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Commercial Matches": {
+      "main": [
+        [
+          {
+            "node": "Auto Select Offers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Auto Select Offers": {
+      "main": [
+        [
+          {
+            "node": "Calculate Commercial Analysis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calculate Commercial Analysis": {
+      "main": [
+        [
+          {
+            "node": "Refresh Tender Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Refresh Tender Summary": {
+      "main": [
+        [
+          {
+            "node": "Format Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Summary": {
+      "main": [
+        [
+          {
+            "node": "Send Summary Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Tender Analysis": {
+      "main": [
+        [
+          {
+            "node": "Run Commercial Matches",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Format Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {}
+}
